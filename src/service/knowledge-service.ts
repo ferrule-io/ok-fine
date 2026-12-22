@@ -3,7 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join, posix } from "node:path";
 import type { Readable } from "node:stream";
 import type { Document } from "yaml";
-import type { Logger, StorageConfig } from "../config.js";
+import type { Logger, ProjectAccess, StorageConfig } from "../config.js";
 import { OkfError } from "../errors.js";
 import { type ConceptRecord, parseConcept } from "../okf/concept.js";
 import {
@@ -32,8 +32,10 @@ import {
   logVerificationEntry,
   prependLogEntry,
 } from "../okf/log-file.js";
+import { isMarkdownTooComplex } from "../okf/markdown.js";
 import {
   blobRevision,
+  isReservedName,
   normalizeConceptIdForWrite,
   normalizeFilePathForWrite,
   PROJECT_RE,
@@ -71,6 +73,23 @@ import { checkActor, type Principal } from "./principal.js";
 /** Former proposal layout: proposals lived under `proposals/` instead of their usual id. */
 const LEGACY_PROPOSAL_DIR = "proposals/";
 const PROPOSAL_TARGET_DIR = "decisions/";
+
+const MAX_LIST_FILTER_CHARS = 512;
+/** Applying frontmatter is quadratic in the number of keys. */
+const MAX_FRONTMATTER_KEYS = 1000;
+
+function assertParseableMarkdown(body: string): void {
+  if (isMarkdownTooComplex(body)) {
+    throw new OkfError("bad_request", 400, "markdown body is too complex to parse");
+  }
+}
+
+/** index.md and log.md are generated; clients may not verify or delete them as if they were concepts. */
+function assertNotServerManaged(filePath: string): void {
+  if (isReservedName(posix.basename(filePath))) {
+    throw new OkfError("invalid_id", 400, `"${filePath}" is a server-managed file, not a concept`);
+  }
+}
 
 /**
  * Tokenize text into lowercase terms by splitting on any run of non-letter/non-digit characters (Unicode aware).
@@ -405,9 +424,14 @@ export class KnowledgeService {
     await tx.writeFile(project, "log.md", prependLogEntry(existing, nowIso().slice(0, 10), entry));
   }
 
+  /** The project's configured rule; own keys only, because names such as `constructor` are valid projects. */
+  private accessRule(project: string): ProjectAccess | undefined {
+    return Object.hasOwn(this.config.projectAccess, project) ? this.config.projectAccess[project] : undefined;
+  }
+
   canReadProject(p: Principal, project: string): boolean {
     if (p.canAdmin) return true;
-    const access = this.config.projectAccess[project];
+    const access = this.accessRule(project);
     if (!access || access.readGroups.length === 0) return true;
     return access.readGroups.some((g) => p.groups.includes(g));
   }
@@ -415,7 +439,7 @@ export class KnowledgeService {
   canWriteProject(p: Principal, project: string): boolean {
     if (p.canAdmin) return true;
     if (!this.canReadProject(p, project)) return false;
-    const access = this.config.projectAccess[project];
+    const access = this.accessRule(project);
     if (!access || access.writeGroups.length === 0) return true;
     return access.writeGroups.some((g) => p.groups.includes(g));
   }
@@ -473,12 +497,39 @@ export class KnowledgeService {
     return out;
   }
 
+  /**
+   * Agents trust the project bound to their repository, so on an instance with access rules a writer may not bind
+   * an open project to a repository that it was not bound to before.
+   */
+  private assertRepositoryBinding(
+    p: Principal,
+    project: string,
+    before: Record<string, unknown> | undefined,
+    after: Record<string, unknown>,
+  ): void {
+    if (p.canAdmin || Object.keys(this.config.projectAccess).length === 0 || this.accessRule(project)) {
+      return;
+    }
+    const bound = this.repositoriesOf(before);
+    if (this.repositoriesOf(after).some((repository) => !bound.includes(repository))) {
+      throw new OkfError(
+        "forbidden",
+        403,
+        "adding a repository binding to this project requires okf:admin; ask an administrator to add it or to give the project a PROJECT_ACCESS rule",
+      );
+    }
+  }
+
   listProjects(
     p: Principal,
     filter: { repository?: string; team?: string; query?: string } = {},
   ): {
     projects: ProjectSummary[];
   } {
+    if ([filter.team, filter.query].some((value) => value !== undefined && value.length > MAX_LIST_FILTER_CHARS)) {
+      throw new OkfError("bad_request", 400, `team and query must be at most ${MAX_LIST_FILTER_CHARS} characters`);
+    }
+
     let wantedRepository: string | null = null;
     if (filter.repository !== undefined) {
       wantedRepository = normalizeRepository(filter.repository);
@@ -495,7 +546,7 @@ export class KnowledgeService {
     const wantedTeam = teamFilter && teamFilter.length > 0 ? teamFilter.toLowerCase() : null;
 
     const queryFilter = filter.query?.trim();
-    const queryTerms = queryFilter && queryFilter.length > 0 ? tokenizeQuery(queryFilter) : [];
+    const queryTerms = queryFilter && queryFilter.length > 0 ? [...new Set(tokenizeQuery(queryFilter))] : [];
     const hasQueryFilter = queryTerms.length > 0;
 
     const projects = this.catalog.projects();
@@ -659,6 +710,17 @@ export class KnowledgeService {
     };
   }
 
+  /** Concepts linking to `id`, without okf:// links from projects the caller cannot read. */
+  private readableInbound(p: Principal, project: string, id: string): string[] {
+    return this.catalog.inbound(project, id).filter((link) => {
+      if (link.startsWith("okf://")) {
+        const sourceProject = link.slice(6).split("/")[0];
+        if (sourceProject && !this.canReadProject(p, sourceProject)) return false;
+      }
+      return true;
+    });
+  }
+
   /**
    * Builds the concept's link views (both intra-project and cross-project).
    */
@@ -698,16 +760,7 @@ export class KnowledgeService {
       }
     }
 
-    // Inbound links (omitting okf:// links from unreadable projects)
-    const inbound = this.catalog.inbound(project, cleanId).filter((link) => {
-      if (link.startsWith("okf://")) {
-        const sourceProject = link.slice(6).split("/")[0];
-        if (sourceProject && !this.canReadProject(p, sourceProject)) return false;
-      }
-      return true;
-    });
-
-    return { outbound, inbound };
+    return { outbound, inbound: this.readableInbound(p, project, cleanId) };
   }
 
   async readConcept(p: Principal, project: string, id: string): Promise<ConceptView> {
@@ -1187,6 +1240,9 @@ export class KnowledgeService {
     if (!args.title || args.title.trim().length === 0 || args.title.length > 200) {
       throw new OkfError("bad_request", 400, "project title must be between 1 and 200 characters");
     }
+    if (args.description) {
+      assertParseableMarkdown(args.description);
+    }
 
     if (!this.canReadProject(p, args.project)) {
       throw new OkfError("project_not_found", 404, "call create_project first");
@@ -1265,6 +1321,10 @@ export class KnowledgeService {
     if (typeof args.frontmatter.type !== "string" || args.frontmatter.type.trim().length === 0) {
       throw new OkfError("invalid_frontmatter", 400, "frontmatter must contain a non-blank string type");
     }
+    if (Object.keys(args.frontmatter).length > MAX_FRONTMATTER_KEYS) {
+      throw new OkfError("invalid_frontmatter", 400, `frontmatter has more than ${MAX_FRONTMATTER_KEYS} keys`);
+    }
+    assertParseableMarkdown(args.body);
 
     let resultPayload!: {
       revision: string;
@@ -1308,6 +1368,10 @@ export class KnowledgeService {
             currentRevision: null,
           });
         }
+      }
+
+      if (cleanId === "overview") {
+        this.assertRepositoryBinding(p, args.project, prev?.frontmatter, args.frontmatter);
       }
 
       const isCreated = existingRev === null;
@@ -1361,7 +1425,7 @@ export class KnowledgeService {
         conceptExists: (id: string) => this.catalog.get(args.project, id) !== undefined,
         fileExists: (bundlePath: string) => tree.exists(bundlePath),
         crossProjectConceptExists: (targetProject: string, targetId: string) =>
-          this.catalog.get(targetProject, targetId) !== undefined,
+          this.canReadProject(p, targetProject) && this.catalog.get(targetProject, targetId) !== undefined,
       });
 
       resultPayload = {
@@ -1413,6 +1477,7 @@ export class KnowledgeService {
     }
     const cleanId = resolveReadPath(s);
     const filePath = `${cleanId}.md`;
+    assertNotServerManaged(filePath);
 
     let newTrustTier!: TrustTier;
     let newRev!: string;
@@ -1499,6 +1564,7 @@ export class KnowledgeService {
     }
     const cleanId = resolveReadPath(s);
     const filePath = `${cleanId}.md`;
+    assertNotServerManaged(filePath);
 
     let brokenInbound: string[] = [];
 
@@ -1516,7 +1582,7 @@ export class KnowledgeService {
         });
       }
 
-      brokenInbound = this.catalog.inbound(args.project, cleanId);
+      brokenInbound = this.readableInbound(p, args.project, cleanId);
 
       await tx.deleteFile(args.project, filePath);
       this.catalog.remove(args.project, cleanId);

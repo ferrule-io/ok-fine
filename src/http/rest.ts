@@ -116,8 +116,8 @@ export function registerRestRoutes(app: FastifyInstance, service: KnowledgeServi
     const { repository, team, query } = z
       .object({
         repository: z.string().optional(),
-        team: z.string().optional(),
-        query: z.string().optional(),
+        team: z.string().max(512).optional(),
+        query: z.string().max(512).optional(),
       })
       .parse(req.query);
     return service.listProjects(principalOf(req), { repository, team, query });

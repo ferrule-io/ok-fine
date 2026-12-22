@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { chmod, link, lstat, rename, rm } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, rename, rm } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
@@ -16,10 +16,36 @@ const HelloMessageSchema = z.object({
   identity: z.string().nullable(),
 });
 
+/** Per-user directory for sockets whose data dir path is too long for a socket address. */
+function fallbackEndpointDir(): string {
+  return join(tmpdir(), `ok-fine-${process.getuid?.() ?? 0}`);
+}
+
+/**
+ * Creates the fallback socket directory if `endpointPath` is in it, and throws unless it is private to this user:
+ * the temp dir is shared, so another user could have created it first to impersonate the host.
+ */
+export async function assertPrivateEndpointDir(endpointPath: string): Promise<void> {
+  const dir = fallbackEndpointDir();
+  if (process.platform === "win32" || dirname(endpointPath) !== dir) {
+    return;
+  }
+  try {
+    await mkdir(dir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  const s = await lstat(dir);
+  if (!s.isDirectory() || s.uid !== process.getuid?.() || (s.mode & 0o077) !== 0) {
+    throw new Error(`refusing to use ${dir}: it must be a directory owned by this user with mode 0700`);
+  }
+}
+
 /**
  * Resolves the local IPC endpoint path for a given data directory:
  * - Windows: named pipe `\\.\pipe\ok-fine-<first 16 hex of sha256(resolved dataDir)>`
- * - Unix: `DATA_DIR/ok-fine.sock` (or `os.tmpdir()/ok-fine-<hash>.sock` if default exceeds 100 bytes)
+ * - Unix: `DATA_DIR/ok-fine.sock` (or `os.tmpdir()/ok-fine-<uid>/<hash>.sock` if default exceeds 100 bytes; call
+ *   `assertPrivateEndpointDir` before using it)
  */
 export function localEndpointPath(dataDir: string): string {
   const resolvedDir = resolve(dataDir);
@@ -29,7 +55,7 @@ export function localEndpointPath(dataDir: string): string {
   }
   const defaultPath = join(resolvedDir, "ok-fine.sock");
   if (Buffer.byteLength(defaultPath) > 100) {
-    return join(tmpdir(), `ok-fine-${hash}.sock`);
+    return join(fallbackEndpointDir(), `${hash}.sock`);
   }
   return defaultPath;
 }
@@ -99,6 +125,7 @@ function probeEndpoint(endpointPath: string): Promise<"listening" | "stale_or_mi
 export async function createLocalHost(options: CreateLocalHostOptions): Promise<RunningLocalHost> {
   const { service, config, log } = options;
   const endpointPath = localEndpointPath(config.dataDir);
+  await assertPrivateEndpointDir(endpointPath);
 
   if (process.platform !== "win32") {
     const probe = await probeEndpoint(endpointPath);
@@ -232,6 +259,7 @@ export async function createLocalHost(options: CreateLocalHostOptions): Promise<
   let inFlightPromise: Promise<void> | undefined;
 
   const rebind = async (): Promise<void> => {
+    await assertPrivateEndpointDir(endpointPath);
     if (closed) return;
     const newServer = net.createServer(handleConnection);
     newServer.on("error", (err) => log.debug({ err }, "local host re-bound server error"));

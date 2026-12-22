@@ -93,9 +93,10 @@ export function createMcpServer(service: KnowledgeService, principal: Principal,
           .describe(
             "Git remote URL of the current repository, e.g. the output of `git remote get-url origin`; returns only the projects bound to it. Omit outside a git repository.",
           ),
-        team: z.string().optional().describe("Case-insensitive match on the overview's `teams`"),
+        team: z.string().max(512).optional().describe("Case-insensitive match on the overview's `teams`"),
         query: z
           .string()
+          .max(512)
           .optional()
           .describe(
             "Keywords matched against title, description, `domains`, and `keywords`; any term matches by word prefix",

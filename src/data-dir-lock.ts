@@ -1,7 +1,8 @@
 import { readFileSync, unlinkSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { ensureDataDir } from "./store/fs-util.js";
 
 /** Checks if a process with the given PID is alive. */
 export function isProcessAlive(pid: number): boolean {
@@ -172,7 +173,7 @@ export async function tryLockDataDir(dataDir: string): Promise<TryLockResult> {
 }
 
 async function doTryLockDataDir(dataDir: string, canonicalDir: string): Promise<TryLockResult> {
-  await mkdir(dataDir, { recursive: true });
+  await ensureDataDir(dataDir);
   const lockPath = join(dataDir, "ok-fine.lock");
   const pid = String(process.pid);
 

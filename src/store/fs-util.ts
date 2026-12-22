@@ -1,9 +1,25 @@
 import { randomBytes } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { access, lstat, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
 import { OkfError } from "../errors.js";
 import type { BundleSource } from "./backend.js";
+
+/**
+ * Creates the data dir, closed to other local users. An existing dir is tightened only when this user owns it;
+ * others (e.g. a Kubernetes volume opened through fsGroup) keep their mode.
+ */
+export async function ensureDataDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!process.getuid) {
+    return;
+  }
+  const { uid, mode } = await stat(dir);
+  if (uid === process.getuid() && (mode & 0o077) !== 0) {
+    await chmod(dir, mode & 0o7700);
+  }
+}
+
 export async function atomicWrite(absPath: string, data: string | Buffer): Promise<void> {
   const dir = dirname(absPath);
   await mkdir(dir, { recursive: true });

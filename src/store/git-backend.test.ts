@@ -257,6 +257,42 @@ describe("GitBackend", () => {
     await storage.close();
   });
 
+  it("rejected push with a clean rebase reports the pushed commit and keeps syncing", async () => {
+    const bare = join(dataDir, "remote.git");
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    const config = loadStorageConfig({
+      DATA_DIR: join(dataDir, "storage-data"),
+      GIT_REMOTE_URL: bare,
+      LOG_LEVEL: "silent",
+    });
+    const storage = await GitBackend.open(config, log);
+    const ext = join(dataDir, "ext");
+    execFileSync("git", ["clone", "-b", "main", bare, ext]);
+    execFileSync("git", ["config", "user.name", "test"], { cwd: ext });
+    execFileSync("git", ["config", "user.email", "test@test"], { cwd: ext });
+    const remoteTip = () => execFileSync("git", ["--git-dir", bare, "rev-parse", "main"]).toString("utf8").trim();
+
+    // The upstream edit of another file lands after this transaction's fetch.
+    const first = await storage.transaction({ projects: ["alpha"] }, async (tx) => {
+      await tx.writeFile("alpha", "a.md", "# Local A\n");
+      await mkdir(join(ext, "beta"));
+      await writeFile(join(ext, "beta", "b.md"), "# Remote B\n");
+      execFileSync("git", ["add", "-A"], { cwd: ext });
+      execFileSync("git", ["commit", "-m", "remote edit"], { cwd: ext });
+      execFileSync("git", ["push", "origin", "main"], { cwd: ext });
+      return { value: null, commit };
+    });
+    expect(first).toMatchObject({ pushed: true, commit: remoteTip(), warnings: [] });
+
+    const second = await storage.transaction({ projects: ["alpha"] }, async (tx) => {
+      await tx.writeFile("alpha", "c.md", "# C\n");
+      return { value: null, commit };
+    });
+    expect(second).toMatchObject({ pushed: true, commit: remoteTip(), warnings: [] });
+    expect((await storage.syncStatus()).lastError).toBeNull();
+    await storage.close();
+  });
+
   it("rejected push with a conflicting rebase keeps this write and earlier unpushed commits as per-project conflicts", async () => {
     const bare = join(dataDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", bare]);
@@ -305,11 +341,10 @@ describe("GitBackend", () => {
     const id = (await storage.conflicts("alpha"))[0]?.id ?? "";
     expect(id).toMatch(/^\d{8}T\d{6}\.\d{3}Z-[0-9a-f]{12}$/);
     expect(err instanceof OkfError ? err.details : null).toEqual({
-      conflicts: [
-        { project: "alpha", id },
-        { project: "beta", id },
-      ],
+      // beta is not part of the transaction; the caller may not be allowed to know about it.
+      conflicts: [{ project: "alpha", id }],
     });
+    expect(err instanceof OkfError ? err.message : "").not.toMatch(/alpha|beta/);
 
     // Current state is the remote's; nothing local survives outside the conflicts.
     expect((await storage.readFile("alpha", "a.md"))?.toString("utf8")).toBe("# Remote A\n");

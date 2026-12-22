@@ -6,6 +6,7 @@ import {
   extractFootnoteLabels,
   extractLinks,
   hasLegacyCitations,
+  isMarkdownTooComplex,
   parseCrossProjectTarget,
 } from "./markdown.js";
 import { conceptIdOfPath, resolveBundlePath, SCHEME_RE } from "./paths.js";
@@ -89,6 +90,14 @@ export function lintConceptFile(
   if (typeof data.type !== "string" || data.type.trim().length === 0) {
     report("warning", "missing_type", "frontmatter has no non-empty string type; not a concept; consumers skip it");
     return issues;
+  }
+
+  if (isMarkdownTooComplex(body)) {
+    report(
+      "error",
+      "markdown_too_complex",
+      "markdown body is too complex to parse; links and footnotes are not checked",
+    );
   }
 
   // Recommended fields

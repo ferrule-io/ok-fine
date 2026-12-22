@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { Document, isAlias, isMap, isSeq, parseDocument, YAMLSeq } from "yaml";
+import { Document, isAlias, isMap, isScalar, isSeq, parseDocument, visit, YAMLSeq } from "yaml";
 
 export function splitFrontmatter(text: string): { yaml: string; body: string } | null {
   if (text.charCodeAt(0) === 0xfeff) {
@@ -24,17 +24,40 @@ export function splitFrontmatter(text: string): { yaml: string; body: string } |
   return { yaml, body };
 }
 
+function hasDuplicateKeys(doc: Document): boolean {
+  let found = false;
+  visit(doc, {
+    Map(_, map) {
+      const seen = new Set<unknown>();
+      for (const { key } of map.items) {
+        const id = isScalar(key) ? key.value : key;
+        if (seen.has(id)) {
+          found = true;
+          return visit.BREAK;
+        }
+        seen.add(id);
+      }
+      return undefined;
+    },
+  });
+  return found;
+}
+
 export function parseFrontmatter(
   yaml: string,
 ):
   | { doc: Document; data: Record<string, unknown> }
   | { error: "invalid_yaml" | "frontmatter_not_mapping"; message: string } {
-  const doc = parseDocument(yaml);
+  // The parser's own unique-key check is quadratic in the number of keys.
+  const doc = parseDocument(yaml, { uniqueKeys: false });
   if (doc.errors.length > 0) {
     return {
       error: "invalid_yaml",
       message: doc.errors.map((e) => e.message).join("; "),
     };
+  }
+  if (hasDuplicateKeys(doc)) {
+    return { error: "invalid_yaml", message: "Map keys must be unique" };
   }
   if (!doc.contents || !isMap(doc.contents)) {
     return {
@@ -47,7 +70,7 @@ export function parseFrontmatter(
 }
 
 export function serializeConcept(doc: Document, body: string): string {
-  const normalizedBody = body.replace(/\r\n/g, "\n").replace(/^\n+/, "").replace(/\s*$/, "");
+  const normalizedBody = body.replace(/\r\n/g, "\n").replace(/^\n+/, "").trimEnd();
   return `---\n${doc.toString({ lineWidth: 0 })}---\n\n${normalizedBody}\n`;
 }
 

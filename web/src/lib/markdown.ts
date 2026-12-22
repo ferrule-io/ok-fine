@@ -5,7 +5,23 @@ import type { SourceRef } from "./sources.js";
 
 const DATA_RASTER_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon);base64,[a-z0-9+/=\s]+$/i;
 
-DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+// Own instance: highlighted code and diagrams are sanitized by the default one, without these hooks.
+const markdownPurify = DOMPurify(window);
+
+// The app's utility classes would let a concept position content over the UI; only renderer classes may stay.
+markdownPurify.addHook("uponSanitizeAttribute", (_node, data) => {
+  if (data.attrName !== "class") {
+    return;
+  }
+  const kept = data.attrValue.split(/\s+/).filter((token) => token.startsWith("okf-"));
+  if (kept.length === 0) {
+    data.keepAttr = false;
+  } else {
+    data.attrValue = kept.join(" ");
+  }
+});
+
+markdownPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.nodeName.toUpperCase() === "IMG") {
     const src = node.getAttribute("src");
     if (src) {
@@ -33,7 +49,7 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
 });
 
 export function sanitizeMarkdownHtml(rawHtml: string): string {
-  return DOMPurify.sanitize(rawHtml, {
+  return markdownPurify.sanitize(rawHtml, {
     ADD_ATTR: ["target", "data-okf-cite", "data-okf-internal", "data-okf-concept", "data-okf-project"],
     FORBID_TAGS: [
       "style",

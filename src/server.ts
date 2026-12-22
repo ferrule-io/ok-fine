@@ -122,16 +122,6 @@ export async function startServer(config: Config, options: StartServerOptions = 
     bodyLimit: 4 * 1024 * 1024,
   });
   app.removeContentTypeParser("text/plain");
-  app.addContentTypeParser(
-    /^text\//,
-    { parseAs: "string", bodyLimit: config.maxFileBytes + 65536 },
-    (_req, body, done) => done(null, body),
-  );
-  app.addContentTypeParser(
-    ["application/gzip", "application/x-gzip", "application/octet-stream"],
-    { parseAs: "buffer", bodyLimit: config.maxArchiveBytes },
-    (_req, body, done) => done(null, body),
-  );
 
   let authHandler: AuthHandler;
 
@@ -396,6 +386,17 @@ export async function startServer(config: Config, options: StartServerOptions = 
   app.decorateRequest("principal", null);
   app.decorateRequest("authInfo", null);
   await app.register(async (secured) => {
+    // Registered here, not on the root: these limits are large, and only routes in this scope authenticate first.
+    secured.addContentTypeParser(
+      /^text\//,
+      { parseAs: "string", bodyLimit: config.maxFileBytes + 65536 },
+      (_req, body, done) => done(null, body),
+    );
+    secured.addContentTypeParser(
+      ["application/gzip", "application/x-gzip", "application/octet-stream"],
+      { parseAs: "buffer", bodyLimit: config.maxArchiveBytes },
+      (_req, body, done) => done(null, body),
+    );
     secured.addHook("onRequest", async (req, reply) => {
       const challenge = await authHandler.authenticate(req);
       if (challenge) return reply.send(challenge);

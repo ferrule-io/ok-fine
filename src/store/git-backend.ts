@@ -20,7 +20,7 @@ import type {
   TransactionResult,
 } from "./backend.js";
 import type { BundleTree } from "./bundle.js";
-import { assertContainedPath, atomicWrite, listTreeFiles, pathExists } from "./fs-util.js";
+import { assertContainedPath, atomicWrite, ensureDataDir, listTreeFiles, pathExists } from "./fs-util.js";
 import { Git, isPushRejection, redactRemote } from "./git.js";
 import { Mutex } from "./mutex.js";
 import { PathIndex } from "./path-index.js";
@@ -294,6 +294,7 @@ export class GitBackend implements StorageBackend {
     const repoDir = join(config.dataDir, "repo");
     const homeDir = join(config.dataDir, "home");
 
+    await ensureDataDir(config.dataDir);
     await mkdir(repoDir, { recursive: true });
     await mkdir(homeDir, { recursive: true });
 
@@ -554,6 +555,7 @@ export class GitBackend implements StorageBackend {
   /**
    * Aborts a failed rebase and keeps HEAD as one conflict per touched project (local refs, plus remote branches
    * when the push succeeds), then resets to the remote branch. Never overwrites an existing conflict.
+   * `message` reaches callers who may not read every touched project, so it names none of them.
    */
   private async preserveConflict(): Promise<{ message: string; conflicts: Array<{ project: string; id: string }> }> {
     await this.git.run(["rebase", "--abort"], { allowFail: true });
@@ -580,12 +582,14 @@ export class GitBackend implements StorageBackend {
     );
     await this.git.run(["reset", "--hard", upstream]);
 
-    let message = `local commits preserved as conflict ${id} in ${projects.join(", ")}`;
+    let message = `local commits preserved as conflict ${id}`;
     if (pushRes.code !== 0) {
-      const reason = pushRes.stderr.trim().split("\n")[0] ?? "";
-      message += ` (kept locally only; pushing the conflict branches failed: ${reason})`;
+      message += " (kept locally only; pushing the conflict branches failed)";
     }
-    this.log.error({ stderr: pushRes.code !== 0 ? pushRes.stderr : undefined }, `rebase conflict; ${message}`);
+    this.log.error(
+      { projects, stderr: pushRes.code !== 0 ? pushRes.stderr : undefined },
+      `rebase conflict; ${message}`,
+    );
     return { message, conflicts };
   }
 
@@ -656,10 +660,11 @@ export class GitBackend implements StorageBackend {
       if (del.code === 0 || del.stderr.includes("remote ref does not exist")) {
         await this.git.run(["update-ref", "-d", marker]);
       } else {
-        const reason = del.stderr.trim().split("\n")[0] ?? "";
-        pending.push(
-          `conflict ${name} resolved; deleting its remote branch failed, will retry on next sync: ${reason}`,
-        );
+        // Callers may not be allowed to know the project, so only the log names it.
+        const id = name.slice(name.indexOf("/") + 1);
+        const message = `conflict ${id} resolved; deleting its remote branch failed, will retry on next sync`;
+        this.log.error({ conflict: name, stderr: del.stderr }, message);
+        pending.push(message);
       }
     }
     return pending;
@@ -803,6 +808,8 @@ export class GitBackend implements StorageBackend {
               if (pushRes.code === 0) {
                 pushSuccess = true;
                 pushed = true;
+                // A rebase after a rejected push replaced the commit made above.
+                commitSha = (await this.git.run(["rev-parse", "HEAD"])).stdout.trim();
                 await this.setRememberedRemoteTip(commitSha);
                 break;
               }
@@ -841,7 +848,12 @@ export class GitBackend implements StorageBackend {
                     "upstream_conflict",
                     409,
                     `change conflicts with a concurrent upstream edit; ${preserved.message}. Re-read, merge the preserved content, then resolve the conflict`,
-                    { conflicts: preserved.conflicts },
+                    {
+                      conflicts:
+                        spec.projects.length === 0
+                          ? preserved.conflicts
+                          : preserved.conflicts.filter(({ project }) => spec.projects.includes(project)),
+                    },
                   );
                 }
               } else {

@@ -1,7 +1,51 @@
-import { marked } from "marked";
+import { createContext, Script } from "node:vm";
+import { marked, type TokensList } from "marked";
 import { conceptIdOfPath, PROJECT_RE, resolveBundlePath, SEGMENT_RE } from "./paths.js";
 
-const FOOTNOTE_RE = /\[\^([^\]\s]+)\](?!:)/g;
+const FOOTNOTE_RE = /\[\^([^\][\s]+)\](?!:)/g;
+
+/** marked is superlinear on some inputs (unmatched links, deep nesting); a longer lex is abandoned. */
+const LEX_BUDGET_MS = 2000;
+/** Bodies up to this length lex fast whatever they contain, so they skip the vm call. */
+const UNGUARDED_CHARS = 4096;
+
+const lexSandbox: { run: (() => TokensList) | null } = { run: null };
+createContext(lexSandbox);
+const lexScript = new Script("run()");
+
+// Parsing, linting, and footnote checks of one concept each need its tokens.
+let lastBody: string | null = null;
+let lastTokens: TokensList | null = null;
+
+/** Lexes `body` within a time budget; null when it takes too long or nests too deeply. Never throws. */
+function lex(body: string): TokensList | null {
+  if (body === lastBody) {
+    return lastTokens;
+  }
+  let tokens: TokensList | null;
+  try {
+    if (body.length <= UNGUARDED_CHARS) {
+      tokens = marked.lexer(body);
+    } else {
+      // A vm timeout is the only way to interrupt synchronous code, including a running regex.
+      lexSandbox.run = () => marked.lexer(body);
+      tokens = lexScript.runInContext(lexSandbox, { timeout: LEX_BUDGET_MS }) as TokensList;
+    }
+  } catch {
+    tokens = null;
+  } finally {
+    lexSandbox.run = null;
+  }
+  lastBody = body;
+  lastTokens = tokens;
+  return tokens;
+}
+
+/** True when `body` cannot be parsed within the budget; its links and footnotes are then unknown. */
+export function isMarkdownTooComplex(body: string): boolean {
+  return lex(body) === null;
+}
+
 export interface CrossProjectLink {
   project: string;
   id: string;
@@ -80,7 +124,10 @@ export function parseCrossProjectTarget(rawHref: string): CrossProjectLink | nul
 }
 
 export function extractCrossProjectLinks(body: string): CrossProjectLink[] {
-  const tokens = marked.lexer(body);
+  const tokens = lex(body);
+  if (!tokens) {
+    return [];
+  }
   const found: CrossProjectLink[] = [];
   const seen = new Set<string>();
 
@@ -105,7 +152,10 @@ export function extractCrossProjectLinks(body: string): CrossProjectLink[] {
 }
 
 export function extractLinks(body: string, conceptId: string): string[] {
-  const tokens = marked.lexer(body);
+  const tokens = lex(body);
+  if (!tokens) {
+    return [];
+  }
   const found: string[] = [];
   const seen = new Set<string>();
 
@@ -127,7 +177,10 @@ export function extractLinks(body: string, conceptId: string): string[] {
 }
 
 export function extractFootnoteLabels(body: string): string[] {
-  const tokens = marked.lexer(body);
+  const tokens = lex(body);
+  if (!tokens) {
+    return [];
+  }
   const labels = new Set<string>();
 
   marked.walkTokens(tokens, (token) => {
@@ -149,7 +202,10 @@ export function extractFootnoteLabels(body: string): string[] {
 
 /** Number of fenced code blocks in the first section titled "Computation", at any heading level. */
 export function computationBlocks(body: string): number {
-  const tokens = marked.lexer(body);
+  const tokens = lex(body);
+  if (!tokens) {
+    return 0;
+  }
   let sectionDepth: number | null = null;
   let count = 0;
 
@@ -171,7 +227,10 @@ export function computationBlocks(body: string): number {
 }
 
 export function hasLegacyCitations(body: string): boolean {
-  const tokens = marked.lexer(body);
+  const tokens = lex(body);
+  if (!tokens) {
+    return false;
+  }
   for (const token of tokens) {
     if (token.type === "heading" && token.depth === 1 && token.text.trim().toLowerCase() === "citations") {
       return true;

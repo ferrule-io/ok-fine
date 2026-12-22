@@ -4,8 +4,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough, Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { PassThrough } from "node:stream";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import * as tar from "tar";
@@ -232,7 +231,12 @@ describe("ok-fine end to end", () => {
     expect(res.headers.get("content-type")).toContain("application/gzip");
     const paths: string[] = [];
     const archive = Buffer.from(await res.arrayBuffer());
-    await pipeline(Readable.from(archive), tar.t({ onReadEntry: (entry) => paths.push(entry.path) }));
+    await tar.list({
+      input: archive,
+      onEntry: (entry) => {
+        paths.push(entry.path);
+      },
+    });
     expect(paths).toEqual(
       expect.arrayContaining([
         "demo/index.md",
@@ -262,6 +266,37 @@ describe("ok-fine end to end", () => {
     const res = await fetch(`${server.url}/api/v1/metrics`, { headers: { authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ window: "24h" });
+  });
+
+  it("answers a large unauthenticated upload to an unknown route without reading the body", async () => {
+    const url = new URL(server.url);
+    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    const client = net.connect({ port: Number(url.port), host: url.hostname }, () => {
+      client.write(
+        "POST /nope HTTP/1.1\r\n" +
+          `Host: ${url.host}\r\n` +
+          "Content-Type: application/octet-stream\r\n" +
+          "Content-Length: 40000000\r\n" +
+          "\r\n" +
+          "partial",
+      );
+    });
+    client.once("data", (chunk) => resolve(chunk.toString("utf8")));
+    client.once("error", reject);
+    client.once("close", () => reject(new Error("closed without a response")));
+    expect(await promise).toMatch(/^HTTP\/1\.1 4\d\d /);
+    client.destroy();
+  });
+
+  it("accepts only JSON on POST /mcp", async () => {
+    const token = await issuer.mintToken({ scope: "okf:read" });
+    const res = await fetch(`${server.url}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" },
+      body: "{}",
+    });
+    expect(res.status).toBe(415);
+    expect(await res.json()).toMatchObject({ error: { code: "unsupported_media" } });
   });
 
   it("rejects unauthenticated request with large body immediately without buffering", async () => {

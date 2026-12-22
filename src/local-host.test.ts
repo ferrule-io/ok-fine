@@ -1,8 +1,8 @@
-import { link, lstat, mkdtemp, rename, rm } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Logger, StorageConfig } from "./config.js";
 import { loadStorageConfig } from "./config.js";
 import { createLocalHost, localEndpointPath } from "./local-host.js";
@@ -107,6 +107,34 @@ describe("local host socket safety", () => {
     const socket = await connectToSocket(host1.endpointPath);
     socket.destroy();
   });
+
+  it.skipIf(process.platform === "win32")(
+    "uses a private per-user socket directory for a long data dir and refuses one open to others",
+    async () => {
+      // Short on purpose: the socket path must stay below the limit that the data dir exceeds.
+      vi.stubEnv("TMPDIR", dataDir);
+      cleanups.push(() => {
+        vi.unstubAllEnvs();
+      });
+      const config = loadStorageConfig({ DATA_DIR: join(dataDir, "d".repeat(100)), LOG_LEVEL: "silent" });
+      const svc = await createTestService(config);
+      cleanups.push(() => svc.close());
+      const socketDir = join(dataDir, `ok-fine-${process.getuid?.()}`);
+
+      const host = await createLocalHost({ service: svc.service, config, log: silent });
+      expect(dirname(host.endpointPath)).toBe(socketDir);
+      expect((await lstat(socketDir)).mode & 0o777).toBe(0o700);
+      (await connectToSocket(host.endpointPath)).destroy();
+      await host.close();
+
+      await rm(socketDir, { recursive: true });
+      await mkdir(socketDir);
+      await chmod(socketDir, 0o777);
+      await expect(createLocalHost({ service: svc.service, config, log: silent })).rejects.toThrow(
+        `refusing to use ${socketDir}`,
+      );
+    },
+  );
 
   it("replaces a stale socket file and starts successfully", async () => {
     if (process.platform === "win32") return;

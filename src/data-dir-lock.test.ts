@@ -1,10 +1,18 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { isProcessAlive, lockDataDir, tryLockDataDir } from "./data-dir-lock.js";
 import { pathExists } from "./store/fs-util.js";
+
+/** Child processes load the TypeScript sources directly, where Node does not map `.js` imports to `.ts` files. */
+const RESOLVE_TS_IMPORTS = `
+import { registerHooks } from "node:module";
+registerHooks({
+  resolve: (specifier, context, next) =>
+    next(specifier.startsWith(".") ? specifier.replace(/\\.js$/, ".ts") : specifier, context),
+});`;
 
 describe("lockDataDir", () => {
   let dataDir: string;
@@ -61,6 +69,18 @@ describe("lockDataDir", () => {
     const third = await tryLockDataDir(dataDir);
     expect(third.acquired).toBe(true);
     if (third.acquired) third.release();
+  });
+
+  it.skipIf(process.platform === "win32")("closes new and existing data dirs to other users", async () => {
+    const created = join(dataDir, "new");
+    const existing = join(dataDir, "existing");
+    await mkdir(existing);
+    await chmod(existing, 0o755);
+    for (const dir of [created, existing]) {
+      const release = await lockDataDir(dir);
+      expect((await stat(dir)).mode & 0o777).toBe(0o700);
+      release();
+    }
   });
 
   it("isProcessAlive checks PID liveness", () => {
@@ -165,7 +185,8 @@ describe("lockDataDir", () => {
   it("serializes concurrent stale takeover so exactly one process acquires", async () => {
     const lockModuleUrl = new URL("./data-dir-lock.ts", import.meta.url).href;
     const childCode = `
-import { tryLockDataDir } from ${JSON.stringify(lockModuleUrl)};
+${RESOLVE_TS_IMPORTS}
+const { tryLockDataDir } = await import(${JSON.stringify(lockModuleUrl)});
 const targetDir = process.argv[1];
 try {
   const res = await tryLockDataDir(targetDir);
@@ -259,7 +280,8 @@ try {
   it("serializes concurrent stale takeover seeded with dead-pid gen-0 guard", async () => {
     const lockModuleUrl = new URL("./data-dir-lock.ts", import.meta.url).href;
     const childCode = `
-import { tryLockDataDir } from ${JSON.stringify(lockModuleUrl)};
+${RESOLVE_TS_IMPORTS}
+const { tryLockDataDir } = await import(${JSON.stringify(lockModuleUrl)});
 const targetDir = process.argv[1];
 try {
   const res = await tryLockDataDir(targetDir);

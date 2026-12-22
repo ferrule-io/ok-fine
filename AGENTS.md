@@ -5,7 +5,7 @@ Guidance for coding agents working on this repository. User-facing documentation
 ## Commands
 
 ```sh
-mise install            # Node 24, pnpm 11
+mise install            # Node 24, pnpm 12
 pnpm install
 pnpm typecheck          # tsc --noEmit over src/, test/, agents/, vitest.config.ts; then web/ (web/tsconfig.json)
 pnpm lint               # biome check (biome.json): lint, formatting, import order; warnings fail too

@@ -27,7 +27,7 @@ The agent package is built from [`agents/`](https://github.com/ferrule-io/ok-fin
 |---|---|---|
 | 1. Org setup | Once per org | Deploy ok-fine and configure the identity provider (below). Single developer: skip and run ok-fine locally over stdio (below). |
 | 2. Developer setup | Once per developer per harness | Install the package, add a user-scope MCP server named `ok-fine`, and log in with the harness's OAuth flow (HTTP only). |
-| 3. Repository onboarding | Once per codebase, by anyone with `okf:write` | Ask the agent to "onboard this repository to ok-fine". The `ok-fine-onboard` skill creates or picks the project, adds the git remote to the overview's `repositories`, and bootstraps up to 30 concepts, each with `sources[].commit` and a `stale_after` 180 days out. The codebase is untouched. |
+| 3. Repository onboarding | Once per codebase, by anyone with `okf:write` (with `PROJECT_ACCESS` configured, binding a project without its own rule needs `okf:admin`) | Ask the agent to "onboard this repository to ok-fine". The `ok-fine-onboard` skill creates or picks the project, adds the git remote to the overview's `repositories`, and bootstraps up to 30 concepts, each with `sources[].commit` and a `stale_after` 180 days out. The codebase is untouched. |
 | 4. Every session | Automatic | The hook/extension tells the agent the repository URL and to call `list_projects` then `search_concepts` before planning or editing, repeating a one-line reminder each prompt until it does; server instructions and the `ok-fine` skill drive capture of durable knowledge after. On recall the agent checks each concept's code sources for drift since `sources[].commit` (treating a commit that is not an ancestor of HEAD as drifted, since `<commit>..HEAD` alone would miss unmerged branches); a stale or drifted concept is re-checked against the code and, without asking the user, corrected if needed, refreshed (`commit` → HEAD, `stale_after` + 180 days), and agent-verified. Work on unmerged branches is recorded as a proposal (`proposal.ref`, trust tier `proposed`) at the concept's usual id; proposals met during recall are resolved in place (landed → current truth, abandoned → deprecated) (see Proposals below). |
 | 5. Maintenance | On demand | Ask the agent to "review ok-fine knowledge". The `ok-fine-review` skill runs lint, finds stale, unverified, drifted, and `stale_after`-less concepts, resolves landed and abandoned proposals, and refreshes and agent-verifies concepts without a human gate. Other deprecations and deletions wait for confirmation; human verification is an optional correction step recorded only on explicit confirmation. |
 
@@ -59,7 +59,7 @@ several repositories) for monorepo splits and multi-repo products.
 
 Without a shared server, each harness starts ok-fine itself from npm
 ([Running locally](https://github.com/ferrule-io/ok-fine/wiki/Running-Locally)); knowledge lives in `~/.ok-fine`.
-Requires Node.js 24.22.1+ (or 26.12.1+) and git.
+Requires Node.js 24.24.0+ (or 26.15.0+) and git.
 
 | Harness | Add server |
 |---|---|
