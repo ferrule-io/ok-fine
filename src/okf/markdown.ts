@@ -1,8 +1,6 @@
-import { posix } from "node:path";
 import { marked } from "marked";
-import { isReservedName, PROJECT_RE, SEGMENT_RE } from "./paths.js";
+import { conceptIdOfPath, PROJECT_RE, resolveBundlePath, SEGMENT_RE } from "./paths.js";
 
-const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 const FOOTNOTE_RE = /\[\^([^\]\s]+)\](?!:)/g;
 export interface CrossProjectLink {
   project: string;
@@ -117,49 +115,9 @@ export function extractLinks(body: string, conceptId: string): string[] {
       return;
     }
 
-    let href = token.href;
-    try {
-      href = decodeURI(href);
-    } catch {
-      // ignore URI decode failures
-    }
-
-    const hashIdx = href.indexOf("#");
-    if (hashIdx !== -1) {
-      href = href.slice(0, hashIdx);
-    }
-    const queryIdx = href.indexOf("?");
-    if (queryIdx !== -1) {
-      href = href.slice(0, queryIdx);
-    }
-
-    if (!href || href.startsWith("//") || SCHEME_RE.test(href)) {
-      return;
-    }
-
-    let resolved: string;
-    if (href.startsWith("/")) {
-      resolved = posix.normalize(href.slice(1));
-    } else {
-      const dir = posix.dirname(conceptId);
-      resolved = posix.normalize(posix.join(dir === "." ? "" : dir, href));
-    }
-
-    if (resolved === ".." || resolved.startsWith("../") || href.endsWith("/")) {
-      return;
-    }
-
-    if (!resolved.endsWith(".md")) {
-      return;
-    }
-
-    const base = posix.basename(resolved);
-    if (isReservedName(base)) {
-      return;
-    }
-
-    const targetId = resolved.slice(0, -3);
-    if (!seen.has(targetId)) {
+    const path = resolveBundlePath(token.href, `${conceptId}.md`);
+    const targetId = path === null ? null : conceptIdOfPath(path);
+    if (targetId !== null && !seen.has(targetId)) {
       seen.add(targetId);
       found.push(targetId);
     }
@@ -189,21 +147,22 @@ export function extractFootnoteLabels(body: string): string[] {
   return Array.from(labels);
 }
 
+/** Number of fenced code blocks in the first section titled "Computation", at any heading level. */
 export function computationBlocks(body: string): number {
   const tokens = marked.lexer(body);
-  let inComputation = false;
+  let sectionDepth: number | null = null;
   let count = 0;
 
   for (const token of tokens) {
-    if (token.type === "heading" && token.depth === 1) {
-      if (token.text.trim().toLowerCase() === "computation") {
-        inComputation = true;
-        continue;
-      } else if (inComputation) {
+    if (token.type === "heading") {
+      if (sectionDepth === null) {
+        if (token.text.trim().toLowerCase() === "computation") {
+          sectionDepth = token.depth;
+        }
+      } else if (token.depth <= sectionDepth) {
         break;
       }
-    }
-    if (inComputation && token.type === "code") {
+    } else if (sectionDepth !== null && token.type === "code" && token.codeBlockStyle !== "indented") {
       count++;
     }
   }

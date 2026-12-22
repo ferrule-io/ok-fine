@@ -26,7 +26,7 @@ Dependencies point downward only:
 
 | Layer | Path | Rule |
 |---|---|---|
-| Format | `src/okf/` | Pure functions, no I/O. All OKF v0.2 rules live here. |
+| Format | `src/okf/` | Pure functions, no I/O. All OKF v0.3 rules live here. |
 | Storage | `src/store/` | `StorageBackend` contract (`backend.ts`), its git implementation (`git-backend.ts`), bundle model, in-memory catalog/search, archives. |
 | Service | `src/service/knowledge-service.ts` | One method per operation. MCP and REST must both call this; never put business logic in transports. Depends only on `StorageBackend`: no repo paths or fs calls except import staging under `DATA_DIR/tmp`. |
 | Transport | `src/mcp/`, `src/http/` | Input validation (zod), permission checks, response shaping. |
@@ -42,13 +42,15 @@ Dependencies point downward only:
 
 Break any of these and you have a bug.
 
-- **Spec fidelity (OKF v0.2):** unknown frontmatter keys, unknown `type` values, comments, and formatting of
+- **Spec fidelity (OKF v0.3):** unknown frontmatter keys, unknown `type` values, comments, and formatting of
   untouched keys must survive a write (`applyFrontmatter`). Never reject a concept for missing optional fields or
   broken links.
-- **Server-managed keys:** `generated` is stamped on every write. `verified` changes only through
+- **Server-managed keys:** `generated` is stamped on every content change (`contentChanged`); bookkeeping-only writes
+  keep it, because verifications older than `generated.at` do not count. `verified` changes only through
   `verify_concept` (`appendVerification`).
 - **Generated files:** ok-fine owns every `index.md` (regenerated deterministically after every mutation, import,
-  and sync) and the project-root `log.md`. Don't add code paths that let clients write them.
+  and sync) and the project-root `log.md`. Don't add code paths that let clients write them. Regeneration keeps the
+  root `index.md` frontmatter and sets only `okf_version`.
 - **Storage state:** all mutations go through `StorageBackend.transaction()` (via its `StorageTx`) or `sync()`;
   in `GitBackend` both hold the single in-process mutex.
   - The resync handler (`setResyncHandler`) runs with the mutex already held and receives its own `StorageTx`;

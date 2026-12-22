@@ -15,9 +15,10 @@ import {
   serializeConcept,
   splitFrontmatter,
 } from "../okf/frontmatter.js";
-import { renderIndex } from "../okf/index-file.js";
+import { okfVersion, renderIndex } from "../okf/index-file.js";
 import { type LintIssue, lintConceptFile } from "../okf/lint.js";
 import {
+  logBodyWithoutFrontmatter,
   logConflictResolutionEntry,
   logCreationEntry,
   logDeletionEntry,
@@ -26,6 +27,7 @@ import {
   logImportEntry,
   logInitializationEntry,
   logMoveEntry,
+  logPathUpgradeEntry,
   logUpdateEntry,
   logVerificationEntry,
   prependLogEntry,
@@ -38,7 +40,20 @@ import {
   resolveReadPath,
 } from "../okf/paths.js";
 import { normalizeRepository } from "../okf/repository.js";
-import { isProposal, isStale, type Status, type TrustTier } from "../okf/semantics.js";
+import {
+  contentChanged,
+  contentTimestamp,
+  displayTitle,
+  isCurrentVerification,
+  isProposal,
+  isStale,
+  latestTimestamp,
+  normalizeVerified,
+  OKF_VERSION,
+  parseTimestamp,
+  type TrustTier,
+} from "../okf/semantics.js";
+import { upgradePathFields } from "../okf/upgrade.js";
 import { extractBundleArchive } from "../store/archive.js";
 import {
   bundleSource,
@@ -127,7 +142,7 @@ export const ORIENT_RULES = `Working rules for ok-fine knowledge:
 6. Record durable knowledge: after completing your task, record durable knowledge, decisions, policies, or runbooks with write_concept.`;
 
 export type IndexEntry =
-  | { kind: "concept"; id: string; title: string; description: string | null; type: string | null }
+  | { kind: "concept"; id: string; title: string; description: string | null; type: string }
   | { kind: "file"; path: string }
   | { kind: "directory"; path: string; conceptCount: number; fileCount: number };
 
@@ -140,16 +155,21 @@ export interface ConceptView {
   body: string;
   derived: {
     title: string;
-    type: string | null;
+    type: string;
     description: string | null;
     tags: string[];
-    status: Status;
+    status: string;
     trustTier: TrustTier;
     stale: boolean;
+    /** As written, also when malformed. */
     staleAfter: string | null;
+    staleAfterMalformed: boolean;
     generatedAt: string | null;
     generatedBy: string | null;
     lastVerifiedAt: string | null;
+    supersededBy: { project: string; id: string } | null;
+    /** `current: false` marks verifications made before the last content change; they do not count for the tier. */
+    verifications: Array<{ by: string; at: string; current: boolean }>;
   } | null;
   links: {
     outbound: Array<{ id: string; exists: boolean; project?: string }>;
@@ -226,6 +246,7 @@ export class KnowledgeService {
       }
       await this.catalog.rebuildProject(project, bundleSource(this.storage, project, tree));
       await this.migrateLegacyProposals(tx, project);
+      await this.upgradeBundle(tx, project);
       await this.regenerateIndexes(tx, project, "all");
     });
   }
@@ -241,12 +262,13 @@ export class KnowledgeService {
       await this.catalog.rebuildProject(project, bundleSource(this.storage, project, tree));
     }
 
-    // Reconciliation: migrate legacy proposals, regenerate all indexes, and ensure log.md; the transaction commits
-    // only on change.
+    // Reconciliation: migrate legacy proposals, upgrade old bundles, regenerate all indexes, and ensure log.md; the
+    // transaction commits only on change.
     await this.storage.transaction({ projects }, async (tx) => {
       let migrated = 0;
       for (const project of projects) {
         migrated += await this.migrateLegacyProposals(tx, project);
+        await this.upgradeBundle(tx, project);
         await this.regenerateIndexes(tx, project, "all");
         if (!(await this.storage.tree(project)).hasFile("log.md")) {
           await tx.writeFile(project, "log.md", "# Update Log\n");
@@ -279,7 +301,7 @@ export class KnowledgeService {
       }
       const id = file.slice(0, -3);
       const record = parseConcept(project, id, file, buf);
-      if (!isProposal(record.frontmatter)) {
+      if (!record || !isProposal(record.frontmatter)) {
         continue;
       }
 
@@ -303,16 +325,62 @@ export class KnowledgeService {
       await tx.writeFile(project, `${target}.md`, buf);
       await tx.deleteFile(project, file);
       this.catalog.remove(project, id);
-      this.catalog.upsert(parseConcept(project, target, `${target}.md`, buf));
+      this.catalog.upsert(project, target, parseConcept(project, target, `${target}.md`, buf));
       await this.prependLog(tx, project, logMoveEntry(record.title, id, target, "process:ok-fine"));
       moved++;
     }
     return moved;
   }
 
+  /**
+   * Upgrades a bundle written for an older OKF version. Path rewrites run once: index regeneration, which must
+   * follow, declares the current version. They repair links, so `generated` stays.
+   */
+  private async upgradeBundle(tx: StorageTx, project: string): Promise<void> {
+    const tree = await this.storage.tree(project);
+
+    if (okfVersion(await this.readRootIndex(project)) !== OKF_VERSION) {
+      for (const file of tree.conceptFiles) {
+        const split = splitFrontmatter((await this.storage.readFile(project, file))?.toString("utf8") ?? "");
+        const parsed = split && parseFrontmatter(split.yaml);
+        if (!parsed || "error" in parsed) {
+          continue;
+        }
+        if (!upgradePathFields(parsed.doc, parsed.data, file, (path) => tree.hasFile(path))) {
+          continue;
+        }
+        const id = file.slice(0, -3);
+        const buf = Buffer.from(serializeConcept(parsed.doc, split.body), "utf8");
+        await tx.writeFile(project, file, buf);
+        this.catalog.upsert(project, id, parseConcept(project, id, file, buf));
+        await this.prependLog(tx, project, logPathUpgradeEntry(displayTitle(parsed.data, id), id));
+      }
+    }
+
+    for (const path of tree.paths) {
+      if (posix.basename(path) !== "log.md") {
+        continue;
+      }
+      const text = (await this.storage.readFile(project, path))?.toString("utf8");
+      const body = text === undefined ? null : logBodyWithoutFrontmatter(text);
+      if (body !== null) {
+        await tx.writeFile(project, path, body);
+      }
+    }
+  }
+
+  private async readRootIndex(project: string): Promise<string | null> {
+    return (await this.storage.readFile(project, "index.md"))?.toString("utf8") ?? null;
+  }
+
   /** Writes every index.md that differs from the planned content and deletes obsolete ones. */
   private async regenerateIndexes(tx: StorageTx, project: string, dirs: string[] | "all"): Promise<void> {
-    const plan = planIndexes(await this.storage.tree(project), dirs, (id) => this.catalog.get(project, id));
+    const plan = planIndexes(
+      await this.storage.tree(project),
+      dirs,
+      (id) => this.catalog.get(project, id),
+      await this.readRootIndex(project),
+    );
     for (const { path, content } of plan) {
       if (content === null) {
         await tx.deleteFile(project, path);
@@ -320,6 +388,16 @@ export class KnowledgeService {
         await tx.writeFile(project, path, content);
       }
     }
+  }
+
+  /** Puts a concept the server just serialized into the catalog. */
+  private catalogWritten(project: string, id: string, buf: Buffer): ConceptRecord {
+    const record = parseConcept(project, id, `${id}.md`, buf);
+    if (!record) {
+      throw new OkfError("internal", 500, "written concept did not parse");
+    }
+    this.catalog.upsert(project, id, record);
+    return record;
   }
 
   private async prependLog(tx: StorageTx, project: string, entry: string): Promise<void> {
@@ -463,27 +541,14 @@ export class KnowledgeService {
       const owners = this.overviewStrings(frontmatter, "owners");
 
       const records = this.catalog.records(project);
-      let latestUpdatedAt: string | null = null;
-      let staleCount = 0;
-
-      for (const r of records) {
-        if (isStale(r.frontmatter, now)) {
-          staleCount++;
-        }
-        if (r.generatedAt) {
-          if (!latestUpdatedAt || r.generatedAt > latestUpdatedAt) {
-            latestUpdatedAt = r.generatedAt;
-          }
-        }
-      }
 
       summaries.push({
         project,
         title,
         description,
         conceptCount: records.length,
-        staleCount,
-        updatedAt: latestUpdatedAt,
+        staleCount: records.filter((r) => isStale(r.frontmatter, now)).length,
+        updatedAt: latestTimestamp(records.map((r) => r.generatedAt)),
         repositories,
         teams,
         domains,
@@ -503,7 +568,6 @@ export class KnowledgeService {
     const frontmatter = overview?.frontmatter;
     const now = new Date();
 
-    let latestUpdatedAt: string | null = null;
     let staleCount = 0;
     const typeCounts: Record<string, number> = {};
     const trustTierCounts: Record<TrustTier, number> = {
@@ -517,14 +581,7 @@ export class KnowledgeService {
       if (isStale(r.frontmatter, now)) {
         staleCount++;
       }
-      if (r.generatedAt) {
-        if (!latestUpdatedAt || r.generatedAt > latestUpdatedAt) {
-          latestUpdatedAt = r.generatedAt;
-        }
-      }
-
-      const tKey = r.type && r.type.length > 0 ? r.type : "Other";
-      typeCounts[tKey] = (typeCounts[tKey] ?? 0) + 1;
+      typeCounts[r.type] = (typeCounts[r.type] ?? 0) + 1;
       trustTierCounts[r.trustTier] = (trustTierCounts[r.trustTier] ?? 0) + 1;
     }
 
@@ -534,7 +591,7 @@ export class KnowledgeService {
       description: overview?.description ?? null,
       conceptCount: records.length,
       staleCount,
-      updatedAt: latestUpdatedAt,
+      updatedAt: latestTimestamp(records.map((r) => r.generatedAt)),
       repositories: this.repositoriesOf(frontmatter),
       teams: this.overviewStrings(frontmatter, "teams"),
       domains: this.overviewStrings(frontmatter, "domains"),
@@ -563,7 +620,7 @@ export class KnowledgeService {
     }
 
     const listing = buildDirListing(tree, cleanDir, (id) => this.catalog.get(project, id));
-    const markdown = renderIndex(listing);
+    const markdown = renderIndex(listing, cleanDir === "" ? await this.readRootIndex(project) : null);
 
     const entries: IndexEntry[] = [];
     for (const c of listing.concepts) {
@@ -608,6 +665,7 @@ export class KnowledgeService {
   private buildConceptLinks(
     p: Principal,
     project: string,
+    tree: BundleTree,
     cleanId: string,
     record: ConceptRecord | null,
   ): {
@@ -618,10 +676,17 @@ export class KnowledgeService {
 
     if (record) {
       for (const targetId of record.outbound) {
-        outbound.push({
-          id: targetId,
-          exists: this.catalog.get(project, targetId) !== undefined,
-        });
+        const exists = this.catalog.get(project, targetId) !== undefined;
+        // A link to a markdown file that is not a concept (e.g. a README) is valid, but no concept edge.
+        if (exists || !tree.hasFile(`${targetId}.md`)) {
+          outbound.push({ id: targetId, exists });
+        }
+      }
+      // Path fields may hold identifiers instead of paths, so a missing target is not a broken link.
+      for (const targetId of record.pathOutbound) {
+        if (this.catalog.get(project, targetId)) {
+          outbound.push({ id: targetId, exists: true });
+        }
       }
       for (const target of record.crossProjectOutbound) {
         const canRead = this.canReadProject(p, target.project);
@@ -661,11 +726,11 @@ export class KnowledgeService {
     }
 
     const text = buf.toString("utf8");
-    const revision = blobRevision(buf);
+    const now = new Date();
 
     const ctx = {
-      now: new Date(),
-      conceptExists: (targetId: string) => this.catalog.get(project, targetId) !== undefined,
+      now,
+      conceptExists: (targetId: string) => tree.hasFile(`${targetId}.md`),
       fileExists: (bundlePath: string) => tree.exists(bundlePath),
       crossProjectConceptExists: (targetProject: string, targetId: string) =>
         this.canReadProject(p, targetProject) && this.catalog.get(targetProject, targetId) !== undefined,
@@ -675,61 +740,40 @@ export class KnowledgeService {
       ...lintConceptFile(`${cleanId}.md`, text, ctx),
       ...(await this.conflictIssues(project, `${cleanId}.md`)),
     ];
-    const split = splitFrontmatter(text);
-
-    if (!split) {
-      return {
-        project,
-        id: cleanId,
-        revision,
-        markdown: text,
-        frontmatter: null,
-        body: text,
-        derived: null,
-        links: this.buildConceptLinks(p, project, cleanId, null),
-        issues,
-      };
-    }
-
-    const parsed = parseFrontmatter(split.yaml);
-    if ("error" in parsed) {
-      return {
-        project,
-        id: cleanId,
-        revision,
-        markdown: text,
-        frontmatter: null,
-        body: split.body,
-        derived: null,
-        links: this.buildConceptLinks(p, project, cleanId, null),
-        issues,
-      };
-    }
-
     const record = parseConcept(project, cleanId, `${cleanId}.md`, buf);
-    const derived = {
-      title: record.title,
-      type: record.type,
-      description: record.description,
-      tags: record.tags,
-      status: record.status,
-      trustTier: record.trustTier,
-      stale: isStale(record.frontmatter, new Date()),
-      staleAfter: record.staleAfter,
-      generatedAt: record.generatedAt,
-      generatedBy: record.generatedBy,
-      lastVerifiedAt: record.lastVerifiedAt,
-    };
+    let derived: ConceptView["derived"] = null;
+    if (record) {
+      const content = contentTimestamp(record.frontmatter);
+      derived = {
+        title: record.title,
+        type: record.type,
+        description: record.description,
+        tags: record.tags,
+        status: record.status,
+        trustTier: record.trustTier,
+        stale: isStale(record.frontmatter, now),
+        staleAfter: record.staleAfter,
+        staleAfterMalformed: record.staleAfter !== null && parseTimestamp(record.frontmatter.stale_after) === null,
+        generatedAt: record.generatedAt,
+        generatedBy: record.generatedBy,
+        lastVerifiedAt: record.lastVerifiedAt,
+        supersededBy: record.supersededBy,
+        verifications: normalizeVerified(record.frontmatter.verified).map((v) => ({
+          ...v,
+          current: isCurrentVerification(content, v.at),
+        })),
+      };
+    }
 
     return {
       project,
       id: cleanId,
-      revision,
+      revision: blobRevision(buf),
       markdown: text,
-      frontmatter: record.frontmatter,
-      body: record.body,
+      frontmatter: record?.frontmatter ?? null,
+      body: record?.body ?? splitFrontmatter(text)?.body ?? text,
       derived,
-      links: this.buildConceptLinks(p, project, cleanId, record),
+      links: this.buildConceptLinks(p, project, tree, cleanId, record),
       issues,
     };
   }
@@ -1177,8 +1221,7 @@ export class KnowledgeService {
       await tx.writeFile(args.project, "overview.md", overviewContent);
       await this.prependLog(tx, args.project, logInitializationEntry(args.actor));
 
-      const overviewBuf = Buffer.from(overviewContent, "utf8");
-      this.catalog.upsert(parseConcept(args.project, "overview", "overview.md", overviewBuf));
+      this.catalogWritten(args.project, "overview", Buffer.from(overviewContent, "utf8"));
 
       await this.regenerateIndexes(tx, args.project, [""]);
 
@@ -1233,6 +1276,7 @@ export class KnowledgeService {
     const txRes = await this.storage.transaction({ projects: [args.project] }, async (tx) => {
       const filePath = `${cleanId}.md`;
       let existingDoc: Document | null = null;
+      let prev: { frontmatter: Record<string, unknown>; body: string } | null = null;
       let existingRev: string | null = null;
       let existingRecord: ConceptRecord | null = null;
 
@@ -1254,6 +1298,7 @@ export class KnowledgeService {
           const parsed = parseFrontmatter(existingSplit.yaml);
           if ("doc" in parsed) {
             existingDoc = parsed.doc;
+            prev = { frontmatter: parsed.data, body: existingSplit.body };
           }
         }
         existingRecord = this.catalog.get(args.project, cleanId) ?? null;
@@ -1276,8 +1321,13 @@ export class KnowledgeService {
         };
       }
 
+      // `generated` marks the last content change: bookkeeping-only writes keep it, so verifications stay current.
+      const keepStamp =
+        prev !== null &&
+        contentTimestamp(prev.frontmatter) !== "invalid" &&
+        !contentChanged(prev, { frontmatter, body: args.body });
       const { doc, ignoredKeys } = applyFrontmatter(existingDoc, frontmatter, {
-        generated: { by: args.actor, at: nowIso() },
+        generated: keepStamp ? null : { by: args.actor, at: nowIso() },
       });
 
       const newContent = serializeConcept(doc, args.body);
@@ -1289,9 +1339,7 @@ export class KnowledgeService {
 
       await tx.writeFile(args.project, filePath, newBuf);
       const newRev = blobRevision(newBuf);
-
-      const newRecord = parseConcept(args.project, cleanId, filePath, newBuf);
-      this.catalog.upsert(newRecord);
+      const newRecord = this.catalogWritten(args.project, cleanId, newBuf);
 
       const touchedDir = posix.dirname(cleanId) === "." ? "" : posix.dirname(cleanId);
       await this.regenerateIndexes(tx, args.project, [touchedDir]);
@@ -1310,7 +1358,7 @@ export class KnowledgeService {
 
       const issues = lintConceptFile(`${cleanId}.md`, newContent, {
         now: new Date(),
-        conceptExists: (id: string) => this.catalog.get(args.project, id) !== undefined,
+        conceptExists: (id: string) => tree.hasFile(`${id}.md`),
         fileExists: (bundlePath: string) => tree.exists(bundlePath),
         crossProjectConceptExists: (targetProject: string, targetId: string) =>
           this.catalog.get(targetProject, targetId) !== undefined,
@@ -1394,6 +1442,14 @@ export class KnowledgeService {
         throw new OkfError("invalid_frontmatter", 400, `cannot verify an unparseable concept: ${parsed.message}`);
       }
 
+      if (typeof parsed.data.type !== "string" || parsed.data.type.trim().length === 0) {
+        throw new OkfError(
+          "invalid_frontmatter",
+          400,
+          "cannot verify a file that is not a concept: frontmatter has no type",
+        );
+      }
+
       appendVerification(parsed.doc, { by: args.actor, at: nowIso() });
       const newContent = serializeConcept(parsed.doc, split.body);
       const newBuf = Buffer.from(newContent, "utf8");
@@ -1401,8 +1457,7 @@ export class KnowledgeService {
       await tx.writeFile(args.project, filePath, newBuf);
       newRev = blobRevision(newBuf);
 
-      const newRecord = parseConcept(args.project, cleanId, filePath, newBuf);
-      this.catalog.upsert(newRecord);
+      const newRecord = this.catalogWritten(args.project, cleanId, newBuf);
       newTrustTier = newRecord.trustTier;
 
       await this.prependLog(tx, args.project, logVerificationEntry(newRecord.title, cleanId, args.actor));
@@ -1693,7 +1748,12 @@ export class KnowledgeService {
       const staged = await fsBundleSource(stagingDir);
       const lintRes = await lintBundle(staged, new Date());
       const fatalErrors = lintRes.issues.filter(
-        (i) => i.severity === "error" && i.code !== "index_frontmatter" && i.code !== "index_no_sections",
+        (i) =>
+          i.severity === "error" &&
+          // Repaired by the bundle upgrade and index regeneration below.
+          i.code !== "index_frontmatter" &&
+          i.code !== "index_no_sections" &&
+          i.code !== "log_frontmatter",
       );
 
       if (fatalErrors.length > 0) {
@@ -1708,6 +1768,7 @@ export class KnowledgeService {
         await tx.replaceProject(args.project, staged);
         await this.catalog.rebuildProject(args.project, staged);
         await this.migrateLegacyProposals(tx, args.project);
+        await this.upgradeBundle(tx, args.project);
         await this.regenerateIndexes(tx, args.project, "all");
         await this.prependLog(tx, args.project, logImportEntry(args.actor));
 

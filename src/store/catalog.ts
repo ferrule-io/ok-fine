@@ -1,6 +1,6 @@
 import MiniSearch from "minisearch";
 import { type ConceptRecord, parseConcept } from "../okf/concept.js";
-import { isStale, type Status, type TrustTier } from "../okf/semantics.js";
+import { isCurrentStatus, isStale, type Status, type TrustTier } from "../okf/semantics.js";
 import type { BundleSource } from "./backend.js";
 import { isConceptPath } from "./bundle.js";
 
@@ -21,13 +21,15 @@ export interface SearchHit {
   id: string;
   title: string;
   description: string | null;
-  type: string | null;
+  type: string;
   tags: string[];
-  status: Status;
+  status: string;
   trustTier: TrustTier;
   stale: boolean;
   score: number | null;
   snippet: string | null;
+  /** The deprecated concept that matched and led here through `superseded_by`: its id, or `okf://project/id`. */
+  supersedes?: string;
 }
 
 interface IndexedDoc {
@@ -127,7 +129,7 @@ export class Catalog {
           continue;
         }
         const id = file.endsWith(".md") ? file.slice(0, -3) : file;
-        this.storeRecord(parseConcept(project, id, file, buf));
+        this.upsert(project, id, parseConcept(project, id, file, buf));
       } catch {
         // ignore unreadable file during rebuild
       }
@@ -142,12 +144,7 @@ export class Catalog {
         if (this.miniSearch.has(key)) {
           this.miniSearch.discard(key);
         }
-        for (const target of record.outbound) {
-          this.removeInboundLink(project, record.id, project, target);
-        }
-        for (const target of record.crossProjectOutbound) {
-          this.removeInboundLink(project, record.id, target.project, target.id);
-        }
+        this.removeInboundLinks(record);
       }
       this.projectRecords.delete(project);
     }
@@ -157,8 +154,31 @@ export class Catalog {
     }
   }
 
-  upsert(record: ConceptRecord): void {
-    this.storeRecord(record);
+  /** Stores a parsed file; `null` (not a concept) removes whatever the id held before. */
+  upsert(project: string, id: string, record: ConceptRecord | null): void {
+    if (record) {
+      this.storeRecord(record);
+    } else {
+      this.remove(project, id);
+    }
+  }
+
+  private addInboundLinks(record: ConceptRecord): void {
+    for (const target of [...record.outbound, ...record.pathOutbound]) {
+      this.addInboundLink(record.project, record.id, record.project, target);
+    }
+    for (const target of record.crossProjectOutbound) {
+      this.addInboundLink(record.project, record.id, target.project, target.id);
+    }
+  }
+
+  private removeInboundLinks(record: ConceptRecord): void {
+    for (const target of [...record.outbound, ...record.pathOutbound]) {
+      this.removeInboundLink(record.project, record.id, record.project, target);
+    }
+    for (const target of record.crossProjectOutbound) {
+      this.removeInboundLink(record.project, record.id, target.project, target.id);
+    }
   }
 
   private addInboundLink(sourceProject: string, sourceId: string, targetProject: string, targetId: string): void {
@@ -201,49 +221,31 @@ export class Catalog {
 
     const prev = pMap.get(id);
     if (prev) {
-      for (const target of prev.outbound) {
-        this.removeInboundLink(project, id, project, target);
-      }
-      for (const target of prev.crossProjectOutbound) {
-        this.removeInboundLink(project, id, target.project, target.id);
-      }
+      this.removeInboundLinks(prev);
     }
-
     pMap.set(id, record);
+    this.addInboundLinks(record);
 
-    for (const target of record.outbound) {
-      this.addInboundLink(project, id, project, target);
-    }
-    for (const target of record.crossProjectOutbound) {
-      this.addInboundLink(project, id, target.project, target.id);
-    }
-    const key = `${project}/${id}`;
-    if (record.parseError) {
-      if (this.miniSearch.has(key)) {
-        this.miniSearch.discard(key);
-      }
+    const doc: IndexedDoc = {
+      key: `${project}/${id}`,
+      project,
+      id,
+      idText: id.replace(/[/\-_]/g, " "),
+      title: record.title,
+      description: record.description ?? "",
+      tags: record.tags.join(" "),
+      type: record.type,
+      body: record.body,
+      keywords: extractStrings(
+        record.frontmatter,
+        record.id === "overview" ? ["keywords", "domains", "teams", "audience"] : ["keywords"],
+      ).join(" "),
+      synonyms: extractStrings(record.frontmatter, ["synonyms", "aliases"]).join(" "),
+    };
+    if (this.miniSearch.has(doc.key)) {
+      this.miniSearch.replace(doc);
     } else {
-      const doc: IndexedDoc = {
-        key,
-        project,
-        id,
-        idText: id.replace(/[/\-_]/g, " "),
-        title: record.title,
-        description: record.description ?? "",
-        tags: record.tags.join(" "),
-        type: record.type ?? "",
-        body: record.body,
-        keywords: extractStrings(
-          record.frontmatter,
-          record.id === "overview" ? ["keywords", "domains", "teams", "audience"] : ["keywords"],
-        ).join(" "),
-        synonyms: extractStrings(record.frontmatter, ["synonyms", "aliases"]).join(" "),
-      };
-      if (this.miniSearch.has(key)) {
-        this.miniSearch.replace(doc);
-      } else {
-        this.miniSearch.add(doc);
-      }
+      this.miniSearch.add(doc);
     }
   }
 
@@ -252,12 +254,7 @@ export class Catalog {
     if (pMap) {
       const prev = pMap.get(id);
       if (prev) {
-        for (const target of prev.outbound) {
-          this.removeInboundLink(project, id, project, target);
-        }
-        for (const target of prev.crossProjectOutbound) {
-          this.removeInboundLink(project, id, target.project, target.id);
-        }
+        this.removeInboundLinks(prev);
       }
       pMap.delete(id);
     }
@@ -288,21 +285,34 @@ export class Catalog {
     return Array.from(sources).sort((a, b) => a.localeCompare(b, "en"));
   }
 
+  /** Follows `superseded_by` from a deprecated concept through readable projects to the last concept in the chain. */
+  private successorOf(record: ConceptRecord, allowed?: (project: string) => boolean): ConceptRecord | undefined {
+    const visited = new Set<string>();
+    let current: ConceptRecord | undefined = record;
+    while (current?.supersededBy) {
+      const { project, id }: { project: string; id: string } = current.supersededBy;
+      const key = `${project}/${id}`;
+      if (visited.has(key) || (allowed && !allowed(project))) {
+        return undefined;
+      }
+      visited.add(key);
+      current = this.get(project, id);
+    }
+    return current === record ? undefined : current;
+  }
+
   search(params: SearchParams): SearchHit[] {
     const limit = Math.max(1, Math.min(100, params.limit ?? 20));
     const now = new Date();
 
     const matchesFilter = (record: ConceptRecord): boolean => {
-      if (record.parseError) {
-        return false;
-      }
       if (params.allowedProjects && !params.allowedProjects(record.project)) {
         return false;
       }
       if (params.project && record.project !== params.project) {
         return false;
       }
-      if (params.type && record.type?.toLowerCase() !== params.type.toLowerCase()) {
+      if (params.type && record.type.toLowerCase() !== params.type.toLowerCase()) {
         return false;
       }
       if (params.tags && params.tags.length > 0) {
@@ -317,8 +327,8 @@ export class Catalog {
           return false;
         }
       } else {
-        // If status is omitted, exclude deprecated
-        if (record.status === "deprecated") {
+        // If status is omitted, exclude deprecated and unknown statuses
+        if (!isCurrentStatus(record.status)) {
           return false;
         }
       }
@@ -339,12 +349,30 @@ export class Catalog {
     if (q.length > 0) {
       const rawHits = this.miniSearch.search(q);
       const results: SearchHit[] = [];
+      const seen = new Set<string>();
 
+      // Hits come best first, so the first one reaching a concept carries its highest score.
       for (const hit of rawHits) {
-        const record = this.get(hit.project, hit.id);
-        if (!record || !matchesFilter(record)) {
+        const matched = this.get(hit.project, hit.id);
+        if (!matched) {
           continue;
         }
+        let record = matched;
+        if (params.status == null && matched.supersededBy) {
+          const visible =
+            (!params.allowedProjects || params.allowedProjects(matched.project)) &&
+            (!params.project || matched.project === params.project);
+          const successor = visible ? this.successorOf(matched, params.allowedProjects) : undefined;
+          if (!successor) {
+            continue;
+          }
+          record = successor;
+        }
+        const key = `${record.project}/${record.id}`;
+        if (seen.has(key) || !matchesFilter(record)) {
+          continue;
+        }
+        seen.add(key);
         const snippet = extractSnippet(record.body, hit.terms, record.description);
         results.push({
           project: record.project,
@@ -358,6 +386,11 @@ export class Catalog {
           stale: isStale(record.frontmatter, now),
           score: hit.score,
           snippet,
+          ...(record === matched
+            ? {}
+            : {
+                supersedes: matched.project === record.project ? matched.id : `okf://${matched.project}/${matched.id}`,
+              }),
         });
       }
 

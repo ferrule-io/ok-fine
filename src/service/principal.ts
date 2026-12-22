@@ -15,7 +15,7 @@ export interface Principal {
 
 export function checkActor(actor: string, p: Principal): string {
   const parsed = parseActor(actor);
-  if (!parsed) {
+  if (!parsed || parsed.kind === "scheme") {
     throw new OkfError("invalid_actor", 400, "actor must be <producer>/<version>, human:<id>, or process:<id>");
   }
 

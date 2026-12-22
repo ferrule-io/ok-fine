@@ -23,7 +23,7 @@ A client only sees the tools its token's scopes allow. Over stdio, every tool is
 | `delete_project` | admin | Remove a whole bundle (`confirm` must repeat the name) |
 | `sync_now` | admin | Fetch, rebase, and push to the git remote now |
 
-`search_concepts` hides `deprecated` concepts unless `status: "deprecated"` is requested. Omitting `project` searches across all projects. The `query` parameter is limited to 512 characters.
+`search_concepts` returns `draft` and `stable` concepts unless `status` is given. When a query matches a deprecated concept with `superseded_by`, its replacement is returned instead, with the deprecated id in `supersedes`. Omitting `project` searches across all projects. The `query` parameter is limited to 512 characters.
 
 # Optimistic concurrency
 

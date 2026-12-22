@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { type ConceptRecord, parseConcept } from "../okf/concept.js";
 import { BundleTree, buildDirListing, lintBundle, planIndexes } from "./bundle.js";
 
 const tree = new BundleTree([
@@ -11,7 +12,8 @@ const tree = new BundleTree([
   "a/b/index.md",
   "empty/index.md",
 ]);
-const lookup = (): undefined => undefined;
+const lookup = (id: string): ConceptRecord | undefined =>
+  parseConcept("p", id, `${id}.md`, Buffer.from("---\ntype: Doc\n---\n")) ?? undefined;
 
 describe("BundleTree", () => {
   it("root listing excludes dirs without content and reserved files", () => {
@@ -21,13 +23,19 @@ describe("BundleTree", () => {
     expect(listing.files).toEqual([]);
   });
 
+  it("lists markdown files that are not concepts as files", () => {
+    const listing = buildDirListing(tree, "", (id) => (id === "overview" ? lookup(id) : undefined));
+    expect(listing.dirs).toEqual([{ name: "a", conceptCount: 0, fileCount: 2 }]);
+    expect(buildDirListing(tree, "a", () => undefined)).toMatchObject({ concepts: [], files: ["x.md"] });
+  });
+
   it("plans every index deepest-first and deletes indexes of content-less dirs", () => {
     const plan = planIndexes(tree, "all", lookup);
     const paths = plan.map((p) => p.path);
     expect(plan).toContainEqual({ path: "empty/index.md", content: null });
     expect(paths.indexOf("a/b/index.md")).toBeLessThan(paths.indexOf("a/index.md"));
     expect(paths.indexOf("a/index.md")).toBeLessThan(paths.indexOf("index.md"));
-    expect(plan.find((p) => p.path === "index.md")?.content).toMatch(/^---\nokf_version: "0.2"\n---/);
+    expect(plan.find((p) => p.path === "index.md")?.content).toMatch(/^---\nokf_version: "0.3"\n---/);
   });
 
   it("plans a touched dir plus its ancestors only", () => {

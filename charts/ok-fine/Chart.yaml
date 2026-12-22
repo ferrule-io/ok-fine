@@ -1,6 +1,6 @@
 apiVersion: v2
 name: ok-fine
-description: OKF v0.2 knowledge repository for AI agents (MCP + REST)
+description: OKF v0.3 knowledge repository for AI agents (MCP + REST)
 type: application
 version: 0.3.18
 appVersion: "0.3.18"

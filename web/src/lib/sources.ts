@@ -6,11 +6,6 @@ export interface SourceRef {
   label: string;
 }
 
-export interface Verification {
-  by: string;
-  at?: string;
-}
-
 const GITHUB_CODE_RE = /^github\.com\/([^/]+)\/([^/]+)\/(.+)$/;
 const GITLAB_CODE_RE = /^gitlab\.com\/([^/]+)\/([^/]+)\/(.+)$/;
 const REPO_RE = /^(github|gitlab)\.com\/[^/]+\/[^/]+$/;
@@ -38,16 +33,15 @@ const KNOWN_FRONTMATTER_KEYS: Record<string, true> = {
   verified: true,
   sources: true,
   stale_after: true,
+  superseded_by: true,
 };
 
 export function readSources(fm: Record<string, unknown> | null): SourceRef[] {
   if (!fm || typeof fm !== "object") {
     return [];
   }
-  const rawSources = fm.sources;
-  if (!Array.isArray(rawSources)) {
-    return [];
-  }
+  // A single mapping counts as a one-item list.
+  const rawSources: unknown[] = Array.isArray(fm.sources) ? fm.sources : [fm.sources];
 
   const results: SourceRef[] = [];
   for (let i = 0; i < rawSources.length; i++) {
@@ -99,27 +93,6 @@ export function readSources(fm: Record<string, unknown> | null): SourceRef[] {
       url,
       label,
     });
-  }
-
-  return results;
-}
-
-export function readVerified(fm: Record<string, unknown> | null): Verification[] {
-  if (!fm || typeof fm !== "object") {
-    return [];
-  }
-  const raw = fm.verified;
-  if (raw == null) {
-    return [];
-  }
-  const list = Array.isArray(raw) ? raw : [raw];
-  const results: Verification[] = [];
-
-  for (const item of list) {
-    if (item && typeof item === "object" && "by" in item && typeof item.by === "string" && item.by.length > 0) {
-      const at = "at" in item && typeof item.at === "string" ? item.at : undefined;
-      results.push(at !== undefined ? { by: item.by, at } : { by: item.by });
-    }
   }
 
   return results;

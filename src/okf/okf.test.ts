@@ -1,12 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { applyFrontmatter, isoAfterDays, parseFrontmatter, serializeConcept, splitFrontmatter } from "./frontmatter.js";
+import {
+  appendVerification,
+  applyFrontmatter,
+  isoAfterDays,
+  parseFrontmatter,
+  serializeConcept,
+  splitFrontmatter,
+} from "./frontmatter.js";
 import { type DirListing, renderIndex } from "./index-file.js";
 import { lintConceptFile, lintLogFile } from "./lint.js";
 import { prependLogEntry } from "./log-file.js";
-import { extractCrossProjectLinks, extractLinks, parseCrossProjectTarget } from "./markdown.js";
+import { computationBlocks, extractCrossProjectLinks, extractLinks, parseCrossProjectTarget } from "./markdown.js";
 import { normalizeConceptIdForWrite, resolveReadPath } from "./paths.js";
 import { normalizeRepository } from "./repository.js";
-import { effectiveStatus, isStale, parseActor, trustTier } from "./semantics.js";
+import { contentChanged, effectiveStatus, isStale, parseActor, parseTimestamp, trustTier } from "./semantics.js";
 
 describe("OKF Core", () => {
   it("frontmatter round-trip keeps comments, unknown keys, flow generated, and string timestamps", () => {
@@ -63,15 +70,97 @@ generated: { by: test-agent/1.0, at: 2026-06-30T14:00:00Z }
     expect(res2.ignoredKeys).toEqual(["verified"]);
   });
 
+  it("re-stamping and verifying keep unknown keys inside generated and verified", () => {
+    const parsed = parseFrontmatter(
+      `type: Doc
+generated: { by: a/1, at: 2026-01-01T00:00:00Z, x-acme-run: 7 }
+verified:
+  by: human:alice
+  at: 2026-01-02T00:00:00Z
+  x-acme-note: checked twice`,
+    );
+    if (!("doc" in parsed)) throw new Error("fixture must parse");
+    applyFrontmatter(parsed.doc, { type: "Doc", title: "T" }, { generated: { by: "b/2", at: "2026-02-01T00:00:00Z" } });
+    appendVerification(parsed.doc, { by: "process:ci", at: "2026-02-02T00:00:00Z" });
+
+    const again = parseFrontmatter(parsed.doc.toString({ lineWidth: 0 }));
+    expect("data" in again && again.data).toEqual({
+      type: "Doc",
+      title: "T",
+      generated: { by: "b/2", at: "2026-02-01T00:00:00Z", "x-acme-run": 7 },
+      verified: [
+        { by: "human:alice", at: "2026-01-02T00:00:00Z", "x-acme-note": "checked twice" },
+        { by: "process:ci", at: "2026-02-02T00:00:00Z" },
+      ],
+    });
+  });
+
+  it("only verifications at or after generated.at set the trust tier", () => {
+    const generated = { by: "a/1", at: "2026-01-02T00:00:00Z" };
+    const human = (at: string) => ({ by: "human:a", at });
+    expect(trustTier({ generated, verified: human("2026-01-01T23:59:59Z") })).toBe("unverified");
+    expect(trustTier({ generated, verified: human("2026-01-02T01:00:00+01:00") })).toBe("human-reviewed");
+    expect(trustTier({ generated, verified: human("2026-01-02") })).toBe("human-reviewed");
+    expect(trustTier({ generated: { by: "a/1", at: "soon" }, verified: human("2026-01-03") })).toBe("unverified");
+  });
+
+  it("parseTimestamp accepts RFC 3339 date-times with offset and dates only", () => {
+    expect(parseTimestamp("2026-01-02")).toBe(Date.UTC(2026, 0, 2));
+    expect(parseTimestamp("2026-01-02t03:04:05.5z")).toBe(Date.UTC(2026, 0, 2, 3, 4, 5, 500));
+    for (const bad of ["2026-02-30", "2026-13-01", "2026-01-02T03:04Z", "2026-01-02T03:04:05", "next tuesday", 5]) {
+      expect(parseTimestamp(bad)).toBeNull();
+    }
+  });
+
+  it("contentChanged ignores bookkeeping and whitespace but not substance", () => {
+    const prev = {
+      frontmatter: { type: "Doc", tags: ["a"], sources: [{ id: "s", resource: "r", commit: "aaaaaaa" }] },
+      body: "One.\n\nTwo.\n",
+    };
+    const refreshed = {
+      type: "Doc",
+      tags: ["a"],
+      status: "stable",
+      stale_after: "2027-01-01",
+      sources: { id: "s", resource: "r", commit: "bbbbbbb", last_modified: "2026-01-01" },
+    };
+    expect(contentChanged(prev, { frontmatter: refreshed, body: "One.  \r\n\r\n\r\nTwo." })).toBe(false);
+    expect(contentChanged(prev, { frontmatter: refreshed, body: "One. Two." })).toBe(true);
+    expect(contentChanged(prev, { frontmatter: { ...refreshed, tags: ["b"] }, body: prev.body })).toBe(true);
+    expect(contentChanged(prev, { frontmatter: { ...refreshed, constructor: "x" }, body: prev.body })).toBe(true);
+  });
+
+  it("computationBlocks counts fenced blocks of a Computation section at any level", () => {
+    const body = `# Revenue
+
+## Computation
+
+    indented
+
+\`\`\`sql
+select 1
+\`\`\`
+
+### Notes
+
+## Other
+
+\`\`\`sql
+select 2
+\`\`\`
+`;
+    expect(computationBlocks(body)).toBe(1);
+  });
+
   it("determines trust tier correctly", () => {
     expect(trustTier({})).toBe("unverified");
     expect(trustTier({ verified: [] })).toBe("unverified");
     expect(trustTier({ verified: { by: "human:a", at: "2026-01-01T00:00:00Z" } })).toBe("human-reviewed");
-    expect(trustTier({ verified: [{ by: "process:x" }] })).toBe("machine-confirmed");
-    expect(trustTier({ proposal: { ref: "https://example.com/pr/1" }, verified: [{ by: "human:a" }] })).toBe(
-      "proposed",
-    );
-    expect(trustTier({ proposal: null, verified: [{ by: "process:x" }] })).toBe("machine-confirmed");
+    const ci = { by: "process:x", at: "2026-01-01T00:00:00Z" };
+    expect(trustTier({ verified: [ci] })).toBe("machine-confirmed");
+    expect(trustTier({ verified: [{ by: "process:x" }] })).toBe("unverified");
+    expect(trustTier({ proposal: { ref: "https://example.com/pr/1" }, verified: [ci] })).toBe("proposed");
+    expect(trustTier({ proposal: null, verified: [ci] })).toBe("machine-confirmed");
   });
 
   it("staleness boundary and effective status", () => {
@@ -85,7 +174,7 @@ generated: { by: test-agent/1.0, at: 2026-06-30T14:00:00Z }
     expect(effectiveStatus({})).toBe("stable");
     expect(effectiveStatus({ status: "draft" })).toBe("draft");
     expect(effectiveStatus({ status: "deprecated" })).toBe("deprecated");
-    expect(effectiveStatus({ status: "unknown" })).toBe("stable");
+    expect(effectiveStatus({ status: "unknown" })).toBe("unknown");
   });
 
   it("parseActor validates according to convention", () => {
@@ -102,7 +191,7 @@ generated: { by: test-agent/1.0, at: 2026-06-30T14:00:00Z }
       id: "finance-nightly",
     });
 
-    expect(parseActor("team:x")).toBeNull();
+    expect(parseActor("team:x")).toEqual({ kind: "scheme", id: "team:x" });
     expect(parseActor("ahormati")).toBeNull();
     expect(parseActor("human:")).toBeNull();
   });
@@ -252,7 +341,7 @@ See [Tier](okf://org/glossary/tier) and [Missing](okf://org/missing/concept).
 
     const rendered = renderIndex(listing);
     expect(rendered).toBe(`---
-okf_version: "0.2"
+okf_version: "0.3"
 ---
 
 # Decision

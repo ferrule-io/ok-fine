@@ -1,7 +1,7 @@
 # ok-fine
 
 A knowledge repository for AI agents. ok-fine stores project knowledge as
-[Open Knowledge Format (OKF) v0.2](https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md)
+[Open Knowledge Format (OKF) v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md)
 bundles and serves it over **MCP** (stdio or Streamable HTTP) and a **REST JSON API**, protected by OAuth 2.1 bearer tokens
 from your own identity provider.
 

@@ -1,10 +1,14 @@
+import { isScalar, Scalar } from "yaml";
+import { parseFrontmatter, splitFrontmatter } from "./frontmatter.js";
+import { OKF_VERSION } from "./semantics.js";
+
 export interface DirListing {
   isRoot: boolean;
   concepts: Array<{
     file: string;
     title: string;
     description: string | null;
-    type: string | null;
+    type: string;
   }>;
   files: string[];
   dirs: Array<{
@@ -14,7 +18,38 @@ export interface DirListing {
   }>;
 }
 
-export function renderIndex(listing: DirListing): string {
+/** `okf_version` declared by a root index.md, or null. */
+export function okfVersion(rootIndex: string | null): string | null {
+  const split = rootIndex === null ? null : splitFrontmatter(rootIndex);
+  const parsed = split && parseFrontmatter(split.yaml);
+  if (!parsed || "error" in parsed) {
+    return null;
+  }
+  const version = parsed.data.okf_version;
+  return typeof version === "string" || typeof version === "number" ? String(version) : null;
+}
+
+/** Root frontmatter with `okf_version` set and everything else in the stored index.md kept. */
+function rootFrontmatter(rootIndex: string | null): string {
+  const split = rootIndex === null ? null : splitFrontmatter(rootIndex);
+  if (!split || split.yaml.trim() === "") {
+    return `okf_version: "${OKF_VERSION}"\n`;
+  }
+  const parsed = parseFrontmatter(split.yaml);
+  if ("error" in parsed) {
+    return `${split.yaml}\n`; // never discard metadata we cannot read; lint reports it
+  }
+  const { doc } = parsed;
+  const current = doc.get("okf_version", true);
+  const node = isScalar(current) ? current : new Scalar(OKF_VERSION);
+  node.value = OKF_VERSION;
+  node.type = Scalar.QUOTE_DOUBLE;
+  doc.set("okf_version", node);
+  return doc.toString({ lineWidth: 0 });
+}
+
+/** `rootIndex` is the stored root index.md, whose metadata survives regeneration. */
+export function renderIndex(listing: DirListing, rootIndex: string | null = null): string {
   const sections: string[] = [];
 
   // Group concepts by type
@@ -28,11 +63,10 @@ export function renderIndex(listing: DirListing): string {
   >();
 
   for (const c of listing.concepts) {
-    const typeKey = c.type && c.type.length > 0 ? c.type : "Other";
-    let list = byType.get(typeKey);
+    let list = byType.get(c.type);
     if (!list) {
       list = [];
-      byType.set(typeKey, list);
+      byType.set(c.type, list);
     }
     list.push({ file: c.file, title: c.title, description: c.description });
   }
@@ -61,7 +95,7 @@ export function renderIndex(listing: DirListing): string {
     sections.push(lines.join("\n"));
   }
 
-  // Non-markdown files
+  // Files that are not concepts
   if (listing.files.length > 0) {
     const sortedFiles = listing.files.slice().sort((a, b) => a.localeCompare(b, "en"));
     const lines: string[] = ["# Files"];
@@ -96,7 +130,7 @@ export function renderIndex(listing: DirListing): string {
   }
 
   if (listing.isRoot) {
-    return `---\nokf_version: "0.2"\n---\n\n${body}`;
+    return `---\n${rootFrontmatter(rootIndex)}---\n\n${body}`;
   }
   return body;
 }

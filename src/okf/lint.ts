@@ -1,16 +1,33 @@
-import { posix } from "node:path";
 import { parseFrontmatter, splitFrontmatter } from "./frontmatter.js";
+import { logBodyWithoutFrontmatter } from "./log-file.js";
 import {
   computationBlocks,
   extractCrossProjectLinks,
   extractFootnoteLabels,
   extractLinks,
   hasLegacyCitations,
+  parseCrossProjectTarget,
 } from "./markdown.js";
-import { ISO_DATETIME, isStale, parseActor } from "./semantics.js";
+import { conceptIdOfPath, resolveBundlePath, SCHEME_RE } from "./paths.js";
+import {
+  effectiveStatus,
+  isCurrentStatus,
+  isEmptyValue,
+  isMapping,
+  isProposal,
+  isStale,
+  normalizeVerified,
+  parseActor,
+  parseTimestamp,
+  TRUST_TIERS,
+  tierOf,
+  toList,
+  trustTier,
+} from "./semantics.js";
 
 const COMMIT_RE = /^[0-9a-f]{7,64}$/i;
 const SHELL_META_OR_WHITESPACE = /[\s`$;|&<>()\\"'`]/;
+const KNOWN_OKF_VERSIONS: unknown[] = ["0.1", "0.2", "0.3"];
 
 export interface LintIssue {
   severity: "error" | "warning" | "info";
@@ -30,439 +47,239 @@ export function lintConceptFile(
   },
 ): LintIssue[] {
   const issues: LintIssue[] = [];
+  const report = (severity: LintIssue["severity"], code: string, message: string): void => {
+    issues.push({ severity, code, path, message });
+  };
+  const checkTimestamp = (key: string, value: unknown): void => {
+    if (!isEmptyValue(value) && parseTimestamp(value) === null) {
+      report(
+        "warning",
+        "invalid_timestamp",
+        `${key} must be an RFC 3339 date-time with offset, or a date (YYYY-MM-DD)`,
+      );
+    }
+  };
+  const checkUsageWindow = (key: string, value: unknown): void => {
+    if (isMapping(value)) {
+      checkTimestamp(`${key}.from`, value.from);
+      checkTimestamp(`${key}.to`, value.to);
+    }
+  };
 
   const split = splitFrontmatter(text);
   if (!split) {
-    issues.push({
-      severity: "error",
-      code: "missing_frontmatter",
-      path,
-      message: "file is missing YAML frontmatter delimited by --- lines",
-    });
+    report(
+      "warning",
+      "missing_frontmatter",
+      "file is missing YAML frontmatter delimited by --- lines; not a concept; consumers skip it",
+    );
     return issues;
   }
 
   const parsed = parseFrontmatter(split.yaml);
   if ("error" in parsed) {
-    issues.push({
-      severity: "error",
-      code: parsed.error,
-      path,
-      message: parsed.message,
-    });
+    report("error", parsed.error, parsed.message);
     return issues;
   }
 
   const { data } = parsed;
   const body = split.body;
 
-  // Concept ID = path without .md
-  const conceptId = path.endsWith(".md") ? path.slice(0, -3) : path;
-
-  // Type check (required)
   if (typeof data.type !== "string" || data.type.trim().length === 0) {
-    issues.push({
-      severity: "error",
-      code: "missing_type",
-      path,
-      message: "frontmatter must contain a non-empty string type",
-    });
+    report("warning", "missing_type", "frontmatter has no non-empty string type; not a concept; consumers skip it");
+    return issues;
   }
 
-  // Recommended fields type validation
-  if ("title" in data && data.title != null && typeof data.title !== "string") {
-    issues.push({
-      severity: "warning",
-      code: "invalid_title",
-      path,
-      message: "title must be a string",
-    });
+  // Recommended fields
+  if (!isEmptyValue(data.title) && typeof data.title !== "string") {
+    report("warning", "invalid_title", "title must be a string");
+  }
+  if (!isEmptyValue(data.description) && typeof data.description !== "string") {
+    report("warning", "invalid_description", "description must be a string");
+  }
+  if (toList(data.tags).some((t) => typeof t !== "string")) {
+    report("warning", "invalid_tags", "tags must be a string or a list of strings");
+  }
+  const status = effectiveStatus(data);
+  if (!isCurrentStatus(status) && status !== "deprecated") {
+    report("warning", "invalid_status", `unknown status "${status}"; treated as not stable`);
   }
 
-  if ("description" in data && data.description != null && typeof data.description !== "string") {
-    issues.push({
-      severity: "warning",
-      code: "invalid_description",
-      path,
-      message: "description must be a string",
-    });
+  // Provenance and trust
+  if (isMapping(data.generated)) {
+    const { by, at } = data.generated;
+    if (typeof by !== "string" || by.trim().length === 0) {
+      report("warning", "generated_missing_by", "generated must contain a non-empty string by");
+    } else if (!parseActor(by)) {
+      report("warning", "invalid_actor", `generated.by "${by}" is not a valid actor`);
+    }
+    checkTimestamp("generated.at", at);
   }
+  checkTimestamp("stale_after", data.stale_after);
+  checkUsageWindow("usage_window", data.usage_window);
 
-  if ("tags" in data && data.tags != null) {
-    if (!Array.isArray(data.tags) || data.tags.some((t) => typeof t !== "string")) {
-      issues.push({
-        severity: "warning",
-        code: "invalid_tags",
-        path,
-        message: "tags must be a list of strings",
-      });
+  for (const entry of toList(data.verified)) {
+    if (!isMapping(entry) || typeof entry.by !== "string" || entry.by.length === 0 || isEmptyValue(entry.at)) {
+      report("warning", "invalid_verified", "verified entry must be a mapping with non-empty by and at");
+      continue;
+    }
+    if (!parseActor(entry.by)) {
+      report("warning", "invalid_actor", `verified.by "${entry.by}" is not a valid actor`);
+    }
+    checkTimestamp("verified[].at", entry.at);
+  }
+  if (!isProposal(data)) {
+    const recorded = tierOf(normalizeVerified(data.verified));
+    if (TRUST_TIERS.indexOf(trustTier(data)) < TRUST_TIERS.indexOf(recorded)) {
+      report(
+        "info",
+        "verification_outdated",
+        "trust tier lowered: verifications predate the last content change; re-check and re-verify",
+      );
     }
   }
 
-  if ("status" in data && data.status != null) {
-    if (data.status !== "draft" && data.status !== "stable" && data.status !== "deprecated") {
-      issues.push({
-        severity: "warning",
-        code: "invalid_status",
-        path,
-        message: 'status must be "draft", "stable", or "deprecated"',
-      });
-    }
-  }
-
-  // Timestamps validation
-  if (data.generated && typeof data.generated === "object") {
-    if (!("by" in data.generated) || typeof data.generated.by !== "string" || data.generated.by.trim().length === 0) {
-      issues.push({
-        severity: "warning",
-        code: "generated_missing_by",
-        path,
-        message: "generated must contain a non-empty string by",
-      });
-    } else {
-      if (!parseActor(data.generated.by)) {
-        issues.push({
-          severity: "warning",
-          code: "invalid_actor",
-          path,
-          message: `generated.by "${data.generated.by}" is not a valid actor`,
-        });
-      }
-    }
-
-    if ("at" in data.generated && data.generated.at != null) {
-      if (typeof data.generated.at !== "string" || !ISO_DATETIME.test(data.generated.at)) {
-        issues.push({
-          severity: "warning",
-          code: "invalid_timestamp",
-          path,
-          message: "generated.at must be an ISO 8601 string with explicit UTC offset",
-        });
-      }
-    }
-  }
-
-  if ("stale_after" in data && data.stale_after != null) {
-    if (typeof data.stale_after !== "string" || !ISO_DATETIME.test(data.stale_after)) {
-      issues.push({
-        severity: "warning",
-        code: "invalid_timestamp",
-        path,
-        message: "stale_after must be an ISO 8601 string with explicit UTC offset",
-      });
-    }
-  }
-
-  if (data.usage_window && typeof data.usage_window === "object") {
-    if ("from" in data.usage_window && data.usage_window.from != null) {
-      if (typeof data.usage_window.from !== "string" || !ISO_DATETIME.test(data.usage_window.from)) {
-        issues.push({
-          severity: "warning",
-          code: "invalid_timestamp",
-          path,
-          message: "usage_window.from must be an ISO 8601 string with explicit UTC offset",
-        });
-      }
-    }
-    if ("to" in data.usage_window && data.usage_window.to != null) {
-      if (typeof data.usage_window.to !== "string" || !ISO_DATETIME.test(data.usage_window.to)) {
-        issues.push({
-          severity: "warning",
-          code: "invalid_timestamp",
-          path,
-          message: "usage_window.to must be an ISO 8601 string with explicit UTC offset",
-        });
-      }
-    }
-  }
-
-  // Verified validation
-  if ("verified" in data && data.verified != null) {
-    const raw = data.verified;
-    const isMapObj = typeof raw === "object" && !Array.isArray(raw);
-    const isList = Array.isArray(raw);
-
-    if (!isMapObj && !isList) {
-      issues.push({
-        severity: "warning",
-        code: "invalid_verified",
-        path,
-        message: "verified must be a mapping or list of mappings",
-      });
-    } else {
-      const entries: unknown[] = isList ? raw : [raw];
-      for (const entry of entries) {
-        if (!entry || typeof entry !== "object") {
-          issues.push({
-            severity: "warning",
-            code: "invalid_verified",
-            path,
-            message: "verified entry must be an object with string by and at",
-          });
-          continue;
-        }
-
-        const byVal = "by" in entry && typeof entry.by === "string" ? entry.by : null;
-        const atVal = "at" in entry && typeof entry.at === "string" ? entry.at : null;
-
-        if (!byVal || !atVal) {
-          issues.push({
-            severity: "warning",
-            code: "invalid_verified",
-            path,
-            message: "verified entry must contain non-empty string by and at",
-          });
-        } else {
-          if (!parseActor(byVal)) {
-            issues.push({
-              severity: "warning",
-              code: "invalid_actor",
-              path,
-              message: `verified.by "${byVal}" is not a valid actor`,
-            });
-          }
-          if (!ISO_DATETIME.test(atVal)) {
-            issues.push({
-              severity: "warning",
-              code: "invalid_timestamp",
-              path,
-              message: "verified[].at must be an ISO 8601 string with explicit UTC offset",
-            });
-          }
-        }
-      }
-    }
-  }
-
-  // Sources validation
+  // Sources
   const sourceIds = new Set<string>();
-  if ("sources" in data && data.sources != null) {
-    if (Array.isArray(data.sources)) {
-      for (const src of data.sources) {
-        if (!src || typeof src !== "object") {
-          continue;
-        }
+  let declaresSourceIds = false;
+  for (const src of toList(data.sources)) {
+    const source = isMapping(src) ? src : {};
+    const { id, resource, author } = source;
+    const hasResource = typeof resource === "string" && resource.trim().length > 0;
+    if (!hasResource) {
+      report("warning", "source_missing_resource", "source must contain a non-empty string resource");
+    } else if (SHELL_META_OR_WHITESPACE.test(resource)) {
+      report("warning", "invalid_resource", "sources[].resource must not contain shell metacharacters or whitespace");
+    }
 
-        if (!("resource" in src) || typeof src.resource !== "string" || src.resource.trim().length === 0) {
-          issues.push({
-            severity: "warning",
-            code: "source_missing_resource",
-            path,
-            message: "source must contain a non-empty string resource",
-          });
-        } else if (SHELL_META_OR_WHITESPACE.test(src.resource)) {
-          issues.push({
-            severity: "warning",
-            code: "invalid_resource",
-            path,
-            message: "sources[].resource must not contain shell metacharacters or whitespace",
-          });
-        }
+    if (!isEmptyValue(source.commit) && (typeof source.commit !== "string" || !COMMIT_RE.test(source.commit))) {
+      report("warning", "invalid_commit", "sources[].commit must be a 7-64 character hex string");
+    }
 
-        if ("commit" in src && src.commit != null) {
-          if (typeof src.commit !== "string" || !COMMIT_RE.test(src.commit)) {
-            issues.push({
-              severity: "warning",
-              code: "invalid_commit",
-              path,
-              message: "sources[].commit must be a 7-64 character hex string",
-            });
-          }
-        }
-
-        if ("id" in src && typeof src.id === "string" && src.id.trim().length > 0) {
-          if (sourceIds.has(src.id)) {
-            issues.push({
-              severity: "warning",
-              code: "duplicate_source_id",
-              path,
-              message: `duplicate source id "${src.id}"`,
-            });
-          } else {
-            sourceIds.add(src.id);
-          }
-        }
-
-        if ("last_modified" in src && src.last_modified != null) {
-          if (typeof src.last_modified !== "string" || !ISO_DATETIME.test(src.last_modified)) {
-            issues.push({
-              severity: "warning",
-              code: "invalid_timestamp",
-              path,
-              message: "sources[].last_modified must be an ISO 8601 string with explicit UTC offset",
-            });
-          }
-        }
-
-        if ("usage_window" in src && src.usage_window && typeof src.usage_window === "object") {
-          if ("from" in src.usage_window && src.usage_window.from != null) {
-            if (typeof src.usage_window.from !== "string" || !ISO_DATETIME.test(src.usage_window.from)) {
-              issues.push({
-                severity: "warning",
-                code: "invalid_timestamp",
-                path,
-                message: "sources[].usage_window.from must be an ISO 8601 string with explicit UTC offset",
-              });
-            }
-          }
-          if ("to" in src.usage_window && src.usage_window.to != null) {
-            if (typeof src.usage_window.to !== "string" || !ISO_DATETIME.test(src.usage_window.to)) {
-              issues.push({
-                severity: "warning",
-                code: "invalid_timestamp",
-                path,
-                message: "sources[].usage_window.to must be an ISO 8601 string with explicit UTC offset",
-              });
-            }
-          }
-        }
+    if (typeof id === "string" && id.trim().length > 0) {
+      declaresSourceIds = true;
+      if (sourceIds.has(id)) {
+        report("warning", "duplicate_source_id", `duplicate source id "${id}"`);
+      } else if (hasResource) {
+        sourceIds.add(id);
       }
     }
+
+    if (!isEmptyValue(author) && (typeof author !== "string" || !parseActor(author))) {
+      const shown = typeof author === "string" ? author : JSON.stringify(author);
+      report("info", "invalid_actor", `sources[].author "${shown}" is not a valid actor, e.g. team:finance`);
+    }
+
+    checkTimestamp("sources[].last_modified", source.last_modified);
+    checkUsageWindow("sources[].usage_window", source.usage_window);
   }
 
-  // Footnote check
-  if (sourceIds.size > 0) {
-    const footnotes = extractFootnoteLabels(body);
-    for (const label of footnotes) {
+  if (declaresSourceIds) {
+    for (const label of extractFootnoteLabels(body)) {
       if (!sourceIds.has(label)) {
-        issues.push({
-          severity: "warning",
-          code: "unknown_footnote_source",
-          path,
-          message: `footnote [^${label}] does not match any source id`,
-        });
+        report("warning", "unknown_footnote_source", `footnote [^${label}] does not match any source id`);
       }
     }
   }
 
-  // Parameters validation
-  if ("parameters" in data && data.parameters != null) {
-    if (!Array.isArray(data.parameters)) {
-      issues.push({
-        severity: "warning",
-        code: "invalid_parameters",
-        path,
-        message: "parameters must be a list",
-      });
-    } else {
-      for (const p of data.parameters) {
-        if (!p || typeof p !== "object" || !("name" in p) || typeof p.name !== "string" || p.name.trim().length === 0) {
-          issues.push({
-            severity: "warning",
-            code: "invalid_parameters",
-            path,
-            message: "parameter entry must have a non-empty string name",
-          });
-        }
-      }
+  // Computations
+  for (const p of toList(data.parameters)) {
+    const valid =
+      isMapping(p) &&
+      typeof p.name === "string" &&
+      p.name.trim().length > 0 &&
+      typeof p.type === "string" &&
+      p.type.trim().length > 0;
+    if (!valid) {
+      report("warning", "invalid_parameters", "parameter entry must have a non-empty string name and type");
     }
   }
 
-  // Attested Computation validation
   if (data.type === "Attested Computation") {
-    if (!("runtime" in data) || typeof data.runtime !== "string" || data.runtime.trim().length === 0) {
-      issues.push({
-        severity: "warning",
-        code: "computation_missing_runtime",
-        path,
-        message: 'Attested Computation requires a non-empty "runtime" field',
-      });
+    if (typeof data.runtime !== "string" || data.runtime.trim().length === 0) {
+      report("warning", "computation_missing_runtime", 'Attested Computation requires a non-empty "runtime" field');
     }
 
     const blocks = computationBlocks(body);
-    const hasComputationPath =
-      "computation" in data && typeof data.computation === "string" && data.computation.trim().length > 0;
+    const computation =
+      typeof data.computation === "string" && data.computation.trim().length > 0 ? data.computation.trim() : null;
 
-    if (!hasComputationPath && blocks !== 1) {
-      issues.push({
-        severity: "warning",
-        code: "computation_ambiguous",
-        path,
-        message: "Attested Computation without computation path must have exactly one code block under # Computation",
-      });
-    } else if (hasComputationPath && blocks >= 1) {
-      issues.push({
-        severity: "warning",
-        code: "computation_ambiguous",
-        path,
-        message: "Attested Computation with computation path must not have code blocks under # Computation",
-      });
-    }
-
-    if (hasComputationPath && typeof data.computation === "string") {
-      const isUrl = /^[a-z][a-z0-9+.-]*:/i.test(data.computation);
-      if (!isUrl) {
-        const compPath = data.computation.startsWith("/")
-          ? data.computation.slice(1)
-          : posix.normalize(posix.join(posix.dirname(path), data.computation));
-        if (!ctx.fileExists(compPath)) {
-          issues.push({
-            severity: "warning",
-            code: "computation_file_missing",
-            path,
-            message: `computation file "${data.computation}" not found in bundle`,
-          });
-        }
+    if (computation === null) {
+      if (blocks !== 1) {
+        report(
+          "warning",
+          "computation_ambiguous",
+          "Attested Computation without computation path must have exactly one fenced code block under a Computation heading",
+        );
+      }
+    } else {
+      if (blocks >= 1) {
+        report(
+          "warning",
+          "computation_ambiguous",
+          "Attested Computation with computation path must not have code blocks under a Computation heading",
+        );
+      }
+      const isUrl = SCHEME_RE.test(computation) || computation.startsWith("//");
+      const file = resolveBundlePath(computation, path);
+      if (!isUrl && (file === null || !ctx.fileExists(file))) {
+        report("warning", "computation_file_missing", `computation file "${computation}" not found in bundle`);
       }
     }
   }
 
-  // Info: outbound links
-  const links = extractLinks(body, conceptId);
-  for (const target of links) {
+  // Succession
+  if (!isEmptyValue(data.superseded_by)) {
+    const value = data.superseded_by;
+    if (status !== "deprecated") {
+      report("info", "superseded_by_ignored", "superseded_by only applies to concepts with status: deprecated");
+    }
+    if (typeof value !== "string") {
+      report("warning", "invalid_superseded_by", "superseded_by must be a string path or URI");
+    } else {
+      let broken = false;
+      if (value.trim().toLowerCase().startsWith("okf:")) {
+        const target = parseCrossProjectTarget(value);
+        broken = !target || ctx.crossProjectConceptExists?.(target.project, target.id) === false;
+      } else if (!SCHEME_RE.test(value.trim()) && !value.trim().startsWith("//")) {
+        const file = resolveBundlePath(value, path);
+        const target = file === null ? null : conceptIdOfPath(file);
+        broken = target === null || !ctx.conceptExists(target);
+      }
+      if (broken) {
+        report("warning", "broken_superseded_by", `superseded_by "${value}" does not name an existing concept`);
+      }
+    }
+  }
+
+  // Links
+  const conceptId = path.endsWith(".md") ? path.slice(0, -3) : path;
+  for (const target of extractLinks(body, conceptId)) {
     if (!ctx.conceptExists(target)) {
-      issues.push({
-        severity: "info",
-        code: "broken_link",
-        path,
-        message: `link to concept "${target}" does not exist`,
-      });
+      report("info", "broken_link", `link to concept "${target}" does not exist`);
     }
   }
-
-  // Warning: cross-project outbound links
   if (ctx.crossProjectConceptExists) {
-    const crossLinks = extractCrossProjectLinks(body);
-    for (const target of crossLinks) {
+    for (const target of extractCrossProjectLinks(body)) {
       if (!ctx.crossProjectConceptExists(target.project, target.id)) {
-        issues.push({
-          severity: "warning",
-          code: "broken_cross_link",
-          path,
-          message: `cross-project link to "okf://${target.project}/${target.id}" does not exist`,
-        });
+        report(
+          "warning",
+          "broken_cross_link",
+          `cross-project link to "okf://${target.project}/${target.id}" does not exist`,
+        );
       }
     }
   }
 
-  // Info: stale
+  // Staleness and legacy forms
   if (isStale(data, ctx.now)) {
-    issues.push({
-      severity: "info",
-      code: "stale",
-      path,
-      message: "concept is past its stale_after date",
-    });
+    report("info", "stale", "concept is past its stale_after date, or the date is malformed");
   }
-
-  // Info: legacy timestamp
   if ("timestamp" in data && !("generated" in data)) {
-    issues.push({
-      severity: "info",
-      code: "legacy_timestamp",
-      path,
-      message: 'concept uses legacy "timestamp" instead of "generated"',
-    });
+    report("info", "legacy_timestamp", 'concept uses legacy "timestamp" instead of "generated"');
   }
-
-  // Info: legacy citations
   if (hasLegacyCitations(body)) {
-    issues.push({
-      severity: "info",
-      code: "legacy_citations",
-      path,
-      message: 'concept contains legacy "# Citations" section',
-    });
+    report("info", "legacy_citations", 'concept contains legacy "# Citations" section');
   }
 
   return issues;
@@ -492,25 +309,22 @@ export function lintIndexFile(path: string, text: string, isRoot: boolean): Lint
           message: parsed.message,
         });
       } else {
-        const keys = Object.keys(parsed.data);
-        for (const k of keys) {
-          if (k !== "okf_version") {
-            issues.push({
-              severity: "error",
-              code: "index_frontmatter",
-              path,
-              message: `root index.md frontmatter must only declare okf_version, found "${k}"`,
-            });
-          }
+        const { data } = parsed;
+        if (!isEmptyValue(data.okf_version) && !KNOWN_OKF_VERSIONS.includes(data.okf_version)) {
+          issues.push({
+            severity: "warning",
+            code: "okf_version_unknown",
+            path,
+            message: `unknown okf_version "${String(data.okf_version)}"`,
+          });
         }
-        if ("okf_version" in parsed.data) {
-          const ver = parsed.data.okf_version;
-          if (ver !== "0.2" && ver !== "0.1") {
+        for (const key of ["title", "description", "license"]) {
+          if (!isEmptyValue(data[key]) && typeof data[key] !== "string") {
             issues.push({
               severity: "warning",
-              code: "okf_version_unknown",
+              code: "invalid_index_metadata",
               path,
-              message: `unknown okf_version "${String(ver)}"`,
+              message: `root index.md ${key} must be a string`,
             });
           }
         }
@@ -533,9 +347,18 @@ export function lintIndexFile(path: string, text: string, isRoot: boolean): Lint
 
 export function lintLogFile(path: string, text: string): LintIssue[] {
   const issues: LintIssue[] = [];
-  const headingRe = /(?:^|\n)##[ \t]+([^\r\n]+)/g;
+  const body = logBodyWithoutFrontmatter(text);
+  if (body !== null) {
+    issues.push({
+      severity: "error",
+      code: "log_frontmatter",
+      path,
+      message: "log.md must not contain frontmatter",
+    });
+  }
 
-  for (const match of text.matchAll(headingRe)) {
+  const headingRe = /(?:^|\n)##[ \t]+([^\r\n]+)/g;
+  for (const match of (body ?? text).matchAll(headingRe)) {
     const headingText = match[1]?.trim();
     if (!headingText || !/^\d{4}-\d{2}-\d{2}$/.test(headingText)) {
       issues.push({

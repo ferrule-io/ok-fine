@@ -1,6 +1,6 @@
 # Concept Templates
 
-Templates and structural conventions for ok-fine knowledge concepts. Sources in code repositories include the repository-relative path and commit hash. For non-code sources (policies, processes, web URLs, documents), `resource` is a URL or stable URI with `title`, `author`, and `last_modified` (ISO 8601 with explicit offset), and `commit` is omitted.
+Templates and structural conventions for ok-fine knowledge concepts. Sources in code repositories include the repository-relative path and commit hash. For non-code sources (policies, processes, web URLs, documents), `resource` is a URL or stable URI with `title`, `author` (an actor such as `team:finance`), and `last_modified` (RFC 3339 with explicit offset, or a date), and `commit` is omitted. When deprecating a concept that has a replacement, set `status: deprecated` and `superseded_by: /<id>.md`.
 
 ## Decision
 
@@ -32,7 +32,7 @@ sources:
   - id: refund-policy
     resource: https://handbook.example.com/finance/refunds
     title: Customer Operations Refund Policy
-    author: Finance Team
+    author: team:finance
     last_modified: 2026-08-15T10:00:00Z
 ```
 
@@ -230,7 +230,7 @@ sources:
   - id: incident-88
     resource: https://status.example.com/incidents/88
     title: Stripe Incident 88 Postmortem
-    author: Payment Ops
+    author: team:payment-ops
     last_modified: 2026-05-10T14:30:00Z
 ```
 
@@ -293,7 +293,7 @@ sources:
   - id: zendesk-macro
     resource: https://support.example.com/agent/macros/360012345678
     title: Zendesk Refund Macro and Handling Guide
-    author: Support Ops
+    author: team:support-ops
     last_modified: 2026-09-15T12:00:00Z
 ```
 
@@ -321,7 +321,7 @@ sources:
   - id: refund-policy
     resource: https://handbook.example.com/finance/refunds-policy
     title: Corporate Customer Refund Policy
-    author: Finance Team
+    author: team:finance
     last_modified: 2026-08-15T10:00:00Z
 ```
 
@@ -349,7 +349,7 @@ sources:
   - id: onboarding-guide
     resource: https://handbook.example.com/ops/customer-onboarding-sop
     title: Customer Onboarding Standard Operating Procedure
-    author: Customer Success
+    author: team:customer-success
     last_modified: 2026-07-20T14:00:00Z
 ```
 
@@ -378,7 +378,7 @@ sources:
   - id: slack-triage
     resource: https://example.slack.com/archives/C01234567/p1696000000000000
     title: Tier 1 to Tier 2 Outage Escalation Protocol
-    author: Support Ops
+    author: team:support-ops
     last_modified: 2026-09-10T16:00:00Z
 ```
 
@@ -406,7 +406,7 @@ sources:
   - id: billing-kb
     resource: https://support.example.com/kb/articles/billing-proration
     title: "Knowledge Base Article: Annual Billing Proration"
-    author: Finance Team
+    author: team:finance
     last_modified: 2026-08-25T11:00:00Z
 ```
 
@@ -434,7 +434,7 @@ sources:
   - id: ad-brief
     resource: https://docs.google.com/document/d/1a2b3c4d5e6f7g8h9/view
     title: Q4 Demand Generation Campaign Brief
-    author: Growth Marketing
+    author: team:growth-marketing
     last_modified: 2026-10-01T08:00:00Z
 ```
 
@@ -464,7 +464,7 @@ sources:
   - id: notion-buyer-persona
     resource: https://notion.example.com/company/product/personas/vp-ops
     title: "Buyer Persona Research: VP Operations"
-    author: Product Marketing
+    author: team:product-marketing
     last_modified: 2026-06-12T15:30:00Z
 ```
 
@@ -492,7 +492,7 @@ sources:
   - id: product-spec
     resource: https://handbook.example.com/commercial/product-catalog
     title: Commercial Product Catalog and Tier Definitions
-    author: Product Team
+    author: team:product
     last_modified: 2026-07-01T10:00:00Z
 ```
 
@@ -520,7 +520,7 @@ sources:
   - id: notion-canned-response
     resource: https://notion.example.com/company/sales/security-canned-response
     title: Security Canned Response Library
-    author: Security Team
+    author: team:security
     last_modified: 2026-09-05T13:45:00Z
 ```
 
@@ -587,7 +587,7 @@ sources:
   - id: refund-policy
     resource: https://handbook.example.com/finance/refunds
     title: Customer Operations Refund Policy
-    author: Finance Team
+    author: team:finance
     last_modified: 2026-08-15T10:00:00Z
 ---
 
@@ -628,7 +628,7 @@ sources:
   - id: billing-kb
     resource: https://support.example.com/kb/articles/billing-proration
     title: "Knowledge Base Article: Annual Billing Proration"
-    author: Finance Team
+    author: team:finance
     last_modified: 2026-08-25T11:00:00Z
 ---
 
