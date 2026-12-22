@@ -28,6 +28,7 @@ Review every resolved project: run steps 2–5 once per project, label findings 
 1. Conformance:
    - Call `lint_project` with `project`.
    - Collect all errors, warnings, and info issues.
+   - `verification_outdated` means the content changed after its verifications, which no longer count towards the trust tier: re-check the concept, then agent-verify it (§5).
 2. Staleness:
    - Call `search_concepts` with `project` and `stale: true`.
 3. Unverified concepts:
@@ -42,7 +43,7 @@ Review every resolved project: run steps 2–5 once per project, label findings 
      - `git log --oneline <commit>..HEAD -- "<path>"` non-empty → source changed (drifted).
    - Concepts without code sources (or sessions without a repository):
      - Freshness means `stale_after` is set and not past.
-     - When a tool available in the session can fetch a source's `resource` URL and report its last-modified time, a source modified after the concept's `generated.at` counts as drifted. Non-code sources define `resource` as a URL (or other stable URI) with no `commit`.
+     - When a tool available in the session can fetch a source's `resource` URL and report its last-modified time, a source modified after the later of the concept's `generated.at` and its latest `verified[].at` counts as drifted. Non-code sources define `resource` as a URL (or other stable URI) with no `commit`.
      - In sessions without a repository, code sources cannot be checked: report them as "drift unchecked (no repository)" rather than refreshing their commit.
    - Check frontmatter from `read_concept`: collect concepts missing `stale_after` as a finding needing update.
 5. Proposals:
@@ -68,15 +69,16 @@ Review every resolved project: run steps 2–5 once per project, label findings 
      - For each code source in `sources`: in a git repository, set `commit` to `git rev-parse HEAD` (drop or replace sources whose file has been moved or deleted). Without a repository, never refresh `sources[].commit`.
      - Set `stale_after` to now + 180 days (ISO 8601 with explicit offset, e.g. `2027-04-03T00:00:00Z`). Concepts missing `stale_after` get it set. Volatile facts (versions, owners, endpoints, deploy targets) may use a shorter horizon (e.g. 90 days). Without a repository, refresh only `stale_after` for non-code concepts after re-checking the source.
    - Call `write_concept` with `project`, `id`, `frontmatter`, `body`, `actor: <harness>/<model>`, `expectedRevision: <revision>`, and `message`.
+   - Refreshing only `stale_after`, `status`, or source commits keeps `generated`, so earlier verifications stay current; changing the body or substantive frontmatter outdates them.
    - Immediately follow with agent verification when applicable (see §5): call `verify_concept` with `project`, `id`, `actor: <harness>/<model>`, and `expectedRevision` set to the revision returned by `write_concept`. Skip agent-verifying code-sourced concepts you could not check against code.
 2. Resolve proposals autonomously exactly as §3 step 8 of the ok-fine skill:
-   - In a git repository: landed → rewrite in place without the `proposal` key against the mainline commit, verify, refresh linked concepts (or deprecate with a successor link when another current concept already records it); abandoned → `status: deprecated` with an `Abandoned:` line; otherwise leave as-is.
+   - In a git repository: landed → rewrite in place without the `proposal` key against the mainline commit, verify, refresh linked concepts (or deprecate with `superseded_by: /<id>.md` and a body link when another current concept already records it); abandoned → `status: deprecated` with an `Abandoned:` line; otherwise leave as-is.
    - Without a repository: decide landed or abandoned only from evidence a session tool can fetch from `ref` (e.g. PR merged or closed); landed → rewrite in place without the `proposal` key, verify (for non-code concepts), refresh linked concepts; abandoned → `status: deprecated` with an `Abandoned:` line; otherwise leave as-is.
 3. Reconcile conflicts (autonomous, no user confirmation needed): for each `unresolved_conflict` lint warning, follow the ok-fine skill's conflict steps (`list_conflicts`, `read_conflict`, merge with `write_concept`/`write_file`, `resolve_conflict` with every path). Report the merges; ask the user only when the two sides contradict each other and the code cannot decide.
 4. Deprecate (requires user confirmation):
    - Apply only after user confirmation (unless the user's initial prompt already instructed to fix or clean up everything).
    - Call `read_concept` to get the latest `revision`.
-   - Update frontmatter to set `status: deprecated`. Add a link in the body to the successor concept if available.
+   - Update frontmatter to set `status: deprecated`. If a successor concept exists, also set `superseded_by: /<id>.md` and link it in the body.
    - Call `write_concept` with `expectedRevision: <revision>`.
 5. Delete (requires explicit user request):
    - Call `delete_concept` with `project`, `id`, `actor: <harness>/<model>`, and `expectedRevision: <revision>` only when explicitly requested by the user.

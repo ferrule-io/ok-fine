@@ -1,3 +1,14 @@
+import { parseFrontmatter, splitFrontmatter } from "./frontmatter.js";
+
+/**
+ * The log without its frontmatter, or null when it has none. Only a YAML mapping counts: a log may open with a
+ * thematic break, and the entries up to the next one must not be taken for metadata.
+ */
+export function logBodyWithoutFrontmatter(text: string): string | null {
+  const split = splitFrontmatter(text);
+  return split && !("error" in parseFrontmatter(split.yaml)) ? split.body : null;
+}
+
 function appendMessage(base: string, message?: string): string {
   if (!message) {
     return base;
@@ -40,6 +51,10 @@ export function logDeletionEntry(id: string, actor: string, message?: string): s
 
 export function logMoveEntry(title: string, fromId: string, toId: string, actor: string): string {
   return `**Move**: Moved \`${fromId}\` to [${title}](/${toId}.md) (by ${actor}).`;
+}
+
+export function logPathUpgradeEntry(title: string, id: string): string {
+  return `**Update**: Rewrote bundle paths for OKF 0.3 in [${title}](/${id}.md) (by process:ok-fine).`;
 }
 
 export function logFileUpdateEntry(path: string, actor: string, message?: string): string {

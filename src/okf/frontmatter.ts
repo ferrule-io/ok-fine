@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { Document, isMap, parseDocument } from "yaml";
+import { Document, isAlias, isMap, isSeq, parseDocument, YAMLSeq } from "yaml";
 
 export function splitFrontmatter(text: string): { yaml: string; body: string } | null {
   if (text.charCodeAt(0) === 0xfeff) {
@@ -71,10 +71,11 @@ function createFormattedNode(doc: Document, key: string, val: unknown): unknown 
   return val;
 }
 
+/** Applies producer keys to `existing` (or a new document). `server.generated: null` keeps the current stamp. */
 export function applyFrontmatter(
   existing: Document | null,
   input: Record<string, unknown>,
-  server: { generated: { by: string; at: string } },
+  server: { generated: { by: string; at: string } | null },
 ): { doc: Document; ignoredKeys: string[] } {
   const ignoredKeys: string[] = [];
 
@@ -128,7 +129,16 @@ export function applyFrontmatter(
       }
     }
 
-    existing.set("generated", existing.createNode(server.generated, { flow: true }));
+    if (server.generated) {
+      const node = existing.get("generated", true);
+      if (isMap(node)) {
+        // In place, so extension keys and comments inside `generated` survive.
+        node.set("by", server.generated.by);
+        node.set("at", server.generated.at);
+      } else {
+        existing.set("generated", existing.createNode(server.generated, { flow: true }));
+      }
+    }
     return { doc: existing, ignoredKeys };
   } else {
     if ("generated" in input) {
@@ -159,7 +169,9 @@ export function applyFrontmatter(
         doc.set(k, createFormattedNode(doc, k, v));
       }
     }
-    doc.set("generated", doc.createNode(server.generated, { flow: true }));
+    if (server.generated) {
+      doc.set("generated", doc.createNode(server.generated, { flow: true }));
+    }
     for (const k of endKeys) {
       if (k in cleanInput) {
         doc.set(k, createFormattedNode(doc, k, cleanInput[k]));
@@ -170,32 +182,29 @@ export function applyFrontmatter(
   }
 }
 
+/** Appends to `verified` on the YAML nodes, so existing entries keep unknown keys, comments, and formatting. */
 export function appendVerification(doc: Document, entry: { by: string; at: string }): void {
-  const js = (doc.toJS() ?? {}) as Record<string, unknown>;
-  const raw = js.verified;
-  let list: Array<{ by: string; at?: string }> = [];
-  if (raw && typeof raw === "object") {
-    if (Array.isArray(raw)) {
-      list = raw.filter((item): item is { by: string; at?: string } =>
-        Boolean(item && typeof item === "object" && typeof item.by === "string" && item.by.length > 0),
-      );
-    } else {
-      if ("by" in raw && typeof raw.by === "string" && raw.by.length > 0) {
-        const atVal = "at" in raw && typeof raw.at === "string" ? raw.at : undefined;
-        list = [{ by: raw.by, at: atVal }];
-      }
-    }
+  const node = doc.createNode(entry, { flow: true });
+  let current = doc.get("verified", true);
+  if (isAlias(current)) {
+    // Copy the target: appending to it would also change the anchored value.
+    current = doc.createNode(current.toJS(doc));
   }
-  list.push(entry);
-  if (list.length === 1) {
-    doc.set("verified", doc.createNode(list[0], { flow: true }));
+  if (isSeq(current)) {
+    current.add(node);
+    doc.set("verified", current);
+  } else if (isMap(current)) {
+    const seq = new YAMLSeq(doc.schema);
+    seq.items.push(current, node);
+    doc.set("verified", seq);
   } else {
-    doc.set("verified", doc.createNode(list.map((e) => doc.createNode(e, { flow: true }))));
+    doc.set("verified", node);
   }
 }
 
+/** Keeps milliseconds: a content write must outdate a verification made earlier in the same second. */
 export function nowIso(): string {
-  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  return new Date().toISOString();
 }
 
 export function isoAfterDays(now: Date, days: number): string {

@@ -191,10 +191,10 @@ Consult this layout when choosing or creating projects:
 | Decision | `decisions/` | 180d | Enduring business or operational decisions. |
 
 3. Non-code sources rules:
-   - For web and document sources: `resource` = URL (Google Doc, Notion page, Zendesk macro, Slack permalink, etc.), plus `title`, `author` (the owning team or role, e.g. `Finance Team`), `last_modified` (from document metadata or the date the user gives; ISO 8601 with explicit offset, e.g. `2026-09-30T14:00:00Z`), and omit `commit`. All three are required for a URL source: if the date is unknown, ask the user; if nobody knows, do not cite that URL yet (seed the concept only from other dated sources, or defer it) and list it as pending in the report. Never substitute the time you read or received the document.
+   - For web and document sources: `resource` = URL (Google Doc, Notion page, Zendesk macro, Slack permalink, etc.), plus `title`, `author` (the owning team or role as an actor, `team:<name>`, e.g. `team:finance`), `last_modified` (from document metadata or the date the user gives; RFC 3339 with explicit offset, e.g. `2026-09-30T14:00:00Z`, or a date), and omit `commit`. All three are required for a URL source: if the date is unknown, ask the user; if nobody knows, do not cite that URL yet (seed the concept only from other dated sources, or defer it) and list it as pending in the report. Never substitute the time you read or received the document.
    - URLs: record the URL exactly as shared; never rewrite, re-encode, or strip parameters, which can change what it points to. Server lint warns (`invalid_resource`) when `resource` contains whitespace or any of `` ` $ ; | & < > ( ) \ ' " ``; a canonical URL containing `&` (e.g. a Slack thread permalink) keeps that warning.
    - Pasted text with no URL: use a stable URI like `urn:ok-fine:pasted:<slug>` with `title` and `author`, plus `last_modified` only when the text or the user states its date.
-   - Timezone offsets: `last_modified` (when present) and `stale_after` must include an explicit offset (e.g. `Z` or `+00:00`).
+   - Timezone offsets: `last_modified` (when present) and `stale_after` are either a date (`2026-09-30`) or a date-time with seconds and an explicit offset (e.g. `Z` or `+00:00`).
    - Source citations: all factual claims must cite sources with footnotes `[^id]` matching a source `id`. Lint warns if a footnote matches no source id.
    - Privacy and confidentiality: never record personal data (customer or employee names, emails, phone numbers) or secrets; `owners` and `author` hold team or role names only.
 4. Concept fields for each seeded concept:
@@ -216,7 +216,7 @@ Consult this layout when choosing or creating projects:
 1. Ask the user once for their email address (there is no git config outside a repository), then walk through each seeded concept with the owner conversationally:
    - Review each concept's title, description, and content with the owner.
    - For each concept the owner confirms (optionally after making requested edits):
-     - Confirmation alone does not change `status`: `verified` survives later writes, so keep the order: set `status: stable` via `write_concept` (with `expectedRevision`) for owner-confirmed concepts, then verify.
+     - Confirmation alone does not change `status`: `verified` survives later writes but counts only while the content is unchanged, so keep the order: set `status: stable` via `write_concept` (with `expectedRevision`) for owner-confirmed concepts, then verify.
      - Call `verify_concept` with `project: <project>`, `id: <id>`, `actor: human:<email>`, and `expectedRevision` set to the revision returned by `write_concept`.
      - The server requires `human:<email>` to equal the authenticated token identity, so this works only when the owner is the person in the current session.
      - On `forbidden_actor`: report the attempted `human:<email>` and the identity the server reports (it may be none, e.g. a token without an identity claim) to the user and leave the concept for the owner to verify in their own session. Never retry as another actor.

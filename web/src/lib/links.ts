@@ -246,28 +246,34 @@ export function resolveHref(href: string, conceptId: string): ResolvedHref {
     return { kind: "invalid" };
   }
 
-  let hash = "";
   const hashIdx = decoded.indexOf("#");
-  if (hashIdx !== -1) {
-    hash = decoded.slice(hashIdx);
-    decoded = decoded.slice(0, hashIdx);
-  }
+  const hash = hashIdx !== -1 ? decoded.slice(hashIdx) : "";
 
-  const queryIdx = decoded.indexOf("?");
-  if (queryIdx !== -1) {
-    decoded = decoded.slice(0, queryIdx);
-  }
+  // Same rule as resolveBundlePath: cut fragment and query first, then decode each segment, so that an encoded
+  // `#` or `?` stays part of the name.
+  const rawPath = (trimmed.split("#", 1)[0] ?? "").split("?", 1)[0] ?? "";
+  const path = rawPath
+    .split("/")
+    .map((segment) => {
+      try {
+        const text = decodeURIComponent(segment);
+        return /[/\\]/.test(text) ? segment : text;
+      } catch {
+        return segment;
+      }
+    })
+    .join("/");
 
   let resolved: string;
-  if (decoded.startsWith("/")) {
-    resolved = posixNormalize(decoded.slice(1));
+  if (path.startsWith("/")) {
+    resolved = posixNormalize(path.slice(1));
   } else {
     const dir = posixDirname(conceptId);
     const prefix = dir === "." ? "" : dir;
-    resolved = posixNormalize(prefix ? `${prefix}/${decoded}` : decoded);
+    resolved = posixNormalize(prefix ? `${prefix}/${path}` : path);
   }
 
-  if (resolved.includes("\\") || resolved === ".." || resolved.startsWith("../") || decoded.endsWith("/")) {
+  if (resolved.includes("\\") || resolved === ".." || resolved.startsWith("../") || path.endsWith("/")) {
     return { kind: "invalid" };
   }
 

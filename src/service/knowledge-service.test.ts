@@ -1,7 +1,7 @@
 import { execSync } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import * as tar from "tar";
 import { afterEach, describe, expect, it } from "vitest";
@@ -68,6 +68,198 @@ describe("KnowledgeService", () => {
     await service.initialize();
     return { service, storage, catalog, dataDir, config };
   }
+
+  /** An OKF 0.2 bundle: root-relative executor path, root index metadata, a README, and frontmatter in log.md. */
+  async function writeV02Bundle(dir: string): Promise<void> {
+    const files: Record<string, string> = {
+      "index.md": '---\nokf_version: "0.2"\ntitle: Acme\nx-acme-owner: a\n---\n\n# Concepts\n',
+      "README.md": "# Read me\n",
+      "log.md": "---\ntitle: Log\n---\n\n# Update Log\n\n## 2026-01-01\n* Old entry\n",
+      "computations/revenue.md":
+        "---\ntype: Attested Computation\nruntime: bigquery\nexecutor: { resource: references/run.md }\n---\n\n# Computation\n\n```sql\nselect 1\n```\n",
+      "references/run.md": "---\ntype: Reference\n---\n\nRun it.\n",
+    };
+    for (const [path, content] of Object.entries(files)) {
+      await mkdir(dirname(join(dir, path)), { recursive: true });
+      await writeFile(join(dir, path), content, "utf8");
+    }
+  }
+
+  async function expectUpgraded(service: KnowledgeService, project: string): Promise<void> {
+    const index = (await service.readFile(alice, project, "index.md")).content;
+    expect(index).toMatch(/^---\nokf_version: "0\.3"\ntitle: Acme\nx-acme-owner: a\n---\n/);
+    const revenue = await service.readConcept(alice, project, "computations/revenue");
+    expect(revenue.frontmatter?.executor).toEqual({ resource: "/references/run.md" });
+    expect(revenue.links.outbound).toEqual([{ id: "references/run", exists: true }]);
+    expect((await service.readConcept(alice, project, "references/run")).links.inbound).toEqual([
+      "computations/revenue",
+    ]);
+    const log = (await service.readFile(alice, project, "log.md")).content;
+    expect(log).toMatch(/^# Update Log\n/);
+    expect(log).toContain("* Old entry");
+    expect(log).toContain("Rewrote bundle paths for OKF 0.3 in [revenue](/computations/revenue.md)");
+    expect((await service.lint(alice, project)).conformant).toBe(true);
+    const root = await service.getIndex(alice, project);
+    expect(root.markdown).toBe(index);
+    expect(root.entries).toContainEqual({ kind: "file", path: "README.md" });
+    expect((await service.getProject(alice, project)).conceptCount).toBe(2);
+  }
+
+  it("import upgrades an OKF 0.2 bundle and later writes keep the root index metadata", async () => {
+    const { service } = await setupService();
+    const parent = await createTempDir();
+    await writeV02Bundle(join(parent, "bundle"));
+    const chunks: Buffer[] = [];
+    for await (const chunk of tar.c({ gzip: true, cwd: parent }, ["bundle"])) chunks.push(chunk);
+
+    const res = await service.importArchive(alice, {
+      project: "acme",
+      actor: "test/1.0",
+      archive: Buffer.concat(chunks),
+    });
+    expect(res.conceptCount).toBe(2);
+    await expectUpgraded(service, "acme");
+
+    await service.writeConcept(alice, {
+      project: "acme",
+      id: "notes/n",
+      frontmatter: { type: "Note" },
+      body: "See the [readme](/README.md).",
+      actor: "test/1.0",
+    });
+    const index = (await service.readFile(alice, "acme", "index.md")).content;
+    expect(index).toMatch(/^---\nokf_version: "0\.3"\ntitle: Acme\nx-acme-owner: a\n---\n/);
+    expect(index).toContain("[notes](notes/)");
+    const note = await service.readConcept(alice, "acme", "notes/n");
+    expect(note.links.outbound).toEqual([]);
+    expect(note.issues).toEqual([]);
+
+    // The same file cannot succeed a concept: write, read, and project lint agree.
+    const retired = await service.writeConcept(alice, {
+      project: "acme",
+      id: "notes/old",
+      frontmatter: { type: "Note", status: "deprecated", superseded_by: "/README.md" },
+      body: "See the [readme](/README.md).",
+      actor: "test/1.0",
+    });
+    const broken = [expect.objectContaining({ code: "broken_superseded_by", path: "notes/old.md" })];
+    expect(retired.issues).toEqual(broken);
+    expect((await service.readConcept(alice, "acme", "notes/old")).issues).toEqual(broken);
+    const lint = await service.lint(alice, "acme");
+    expect(lint.issues.filter((i) => i.path.startsWith("notes/"))).toEqual(broken);
+
+    // A file without a type is readable but cannot be verified.
+    expect((await service.readConcept(alice, "acme", "README")).derived).toBeNull();
+    await expect(
+      service.verifyConcept(alice, { project: "acme", id: "README", actor: "test/1.0" }),
+    ).rejects.toMatchObject({ code: "invalid_frontmatter", status: 400 });
+  });
+
+  it("initialize upgrades an OKF 0.2 bundle once and commits it", async () => {
+    const { service, storage, config, dataDir } = await setupService();
+    await service.createProject(alice, { project: "other", title: "Other", actor: "test/1.0" });
+    const repoDir = join(dataDir, "repo");
+    await writeV02Bundle(join(repoDir, "acme"));
+    execSync("git add acme && git -c user.name=t -c user.email=t@t commit -m seed", { cwd: repoDir });
+    await storage.close();
+
+    const reopened = await GitBackend.open(config, mockLogger);
+    const upgraded = new KnowledgeService({ config, storage: reopened, catalog: new Catalog(), log: mockLogger });
+    await upgraded.initialize();
+    await expectUpgraded(upgraded, "acme");
+    expect(execSync("git status --porcelain", { cwd: repoDir }).toString("utf8")).toBe("");
+
+    const head = execSync("git rev-parse HEAD", { cwd: repoDir }).toString("utf8");
+    await upgraded.initialize();
+    expect(execSync("git rev-parse HEAD", { cwd: repoDir }).toString("utf8")).toBe(head);
+  });
+
+  it("bookkeeping writes keep verifications current; content changes outdate them", async () => {
+    const { service } = await setupService();
+    await service.createProject(alice, { project: "demo", title: "Demo", actor: "test/1.0" });
+    const write = (commit: string, stale_after: string, body: string) =>
+      service.writeConcept(alice, {
+        project: "demo",
+        id: "doc",
+        frontmatter: {
+          type: "Doc",
+          stale_after,
+          sources: [{ id: "s", resource: "github.com/acme/shop/a.md", commit }],
+        },
+        body,
+        actor: "agent/1.0",
+      });
+    const derived = async () => (await service.readConcept(alice, "demo", "doc")).derived;
+
+    await write("aaaaaaa", "2098-01-01T00:00:00Z", "Content.");
+    await service.verifyConcept(alice, { project: "demo", id: "doc", actor: "human:alice" });
+    const before = await derived();
+
+    await write("bbbbbbb", "2099-01-01T00:00:00Z", "Content.\n\n");
+    const refreshed = await derived();
+    expect(refreshed?.trustTier).toBe("human-reviewed");
+    expect(refreshed?.generatedAt).toBe(before?.generatedAt);
+    expect(refreshed?.staleAfter).toBe("2099-01-01T00:00:00Z");
+
+    await write("bbbbbbb", "2099-01-01T00:00:00Z", "New content.");
+    expect((await derived())?.trustTier).toBe("unverified");
+
+    const res = await service.verifyConcept(alice, { project: "demo", id: "doc", actor: "process:ci" });
+    expect(res.trustTier).toBe("machine-confirmed");
+    const view = await service.readConcept(alice, "demo", "doc");
+    expect(view.frontmatter?.verified).toHaveLength(2);
+    expect(view.derived?.verifications.map((v) => [v.by, v.current])).toEqual([
+      ["human:alice", false],
+      ["process:ci", true],
+    ]);
+    expect(view.issues).toContainEqual(expect.objectContaining({ code: "verification_outdated", severity: "info" }));
+  });
+
+  it("search follows superseded_by and treats malformed dates and unknown statuses as not current", async () => {
+    const { service } = await setupService();
+    await service.createProject(alice, { project: "demo", title: "Demo", actor: "test/1.0" });
+    const write = (id: string, frontmatter: Record<string, unknown>, body = "Body.") =>
+      service.writeConcept(alice, {
+        project: "demo",
+        id,
+        frontmatter: { type: "Metric", ...frontmatter },
+        body,
+        actor: "test/1.0",
+      });
+    const ids = async (params: Parameters<KnowledgeService["search"]>[1]) =>
+      (await service.search(alice, { project: "demo", ...params })).results.map((r) => r.id);
+
+    await write("metrics/new", {});
+    await write("metrics/old", { status: "deprecated", superseded_by: "new.md" }, "The zebra metric.");
+    const hits = (await service.search(alice, { query: "zebra" })).results;
+    expect(hits.map((h) => [h.id, h.supersedes])).toEqual([["metrics/new", "metrics/old"]]);
+    expect(await ids({ query: "zebra", status: "deprecated" })).toEqual(["metrics/old"]);
+    expect((await service.readConcept(alice, "demo", "metrics/old")).derived?.supersededBy).toEqual({
+      project: "demo",
+      id: "metrics/new",
+    });
+
+    // A cycle has no replacement to offer.
+    await write("loop/a", { status: "deprecated", superseded_by: "b.md" }, "The giraffe metric.");
+    await write("loop/b", { status: "deprecated", superseded_by: "/loop/a.md" }, "The giraffe metric.");
+    expect(await ids({ query: "giraffe" })).toEqual([]);
+
+    await write("dates/malformed", { stale_after: "next tuesday" });
+    await write("dates/past", { stale_after: "2020-01-01" });
+    await write("dates/future", { stale_after: "2099-01-01" });
+    await write("dates/no-offset", { stale_after: "2099-01-01T00:00" });
+    expect(await ids({ stale: true })).toEqual(["dates/malformed", "dates/no-offset", "dates/past"]);
+    expect((await service.readConcept(alice, "demo", "dates/malformed")).derived).toMatchObject({
+      staleAfter: "next tuesday",
+      staleAfterMalformed: true,
+    });
+
+    await write("misc/archived", { status: "archived", tags: "sales, orders" });
+    expect(await ids({})).not.toContain("misc/archived");
+    const archived = await service.readConcept(alice, "demo", "misc/archived");
+    expect(archived.derived).toMatchObject({ status: "archived", tags: ["sales, orders"] });
+    expect(archived.issues.map((i) => i.code)).toEqual(["invalid_status"]);
+  });
 
   it("per-concept lint reports a missing computation file until the file is written", async () => {
     const { service } = await setupService();
@@ -515,7 +707,7 @@ describe("KnowledgeService", () => {
     expect(v3.frontmatter?.verified).toHaveLength(2);
   });
 
-  it("writeConcept echoing a different verified ignores it and leaves tier unchanged", async () => {
+  it("writeConcept echoing a different verified ignores it and keeps the recorded entries", async () => {
     const { service } = await setupService();
 
     await service.createProject(alice, {
@@ -554,7 +746,8 @@ describe("KnowledgeService", () => {
 
     expect(res.ignoredKeys).toContain("verified");
     const doc = await service.readConcept(alice, "demo", "doc");
-    expect(doc.derived?.trustTier).toBe("human-reviewed");
+    expect(doc.derived?.trustTier).toBe("unverified"); // the title changed after the verification
+    expect(doc.frontmatter?.verified).toMatchObject({ by: "human:alice" });
   });
 
   it("search: title match outranks body match, hides deprecated by default, and filters by stale", async () => {
@@ -1077,10 +1270,10 @@ title: Remote X
       service.importArchive(alice, { project: "target", actor: "human:alice", archive: symBuf }),
     ).rejects.toMatchObject({ code: "invalid_archive" });
 
-    // Non-conformant bundle: concept without type
+    // Non-conformant bundle: frontmatter is not valid YAML
     const nonConfDir = await createTempDir();
     execSync(`mkdir -p "${join(nonConfDir, "bundle")}"`);
-    await writeFile(join(nonConfDir, "bundle", "bad.md"), "---\ntitle: Missing Type\n---\n# No type");
+    await writeFile(join(nonConfDir, "bundle", "bad.md"), "---\ntype: [unclosed\n---\n# Bad YAML");
 
     const nonConfChunks: Buffer[] = [];
     const pNonConf = tar.c({ gzip: true, cwd: nonConfDir }, ["bundle"]);
@@ -1097,7 +1290,7 @@ title: Remote X
     expect(nonConformant).toMatchObject({
       code: "bundle_not_conformant",
       status: 422,
-      details: { issues: expect.arrayContaining([expect.objectContaining({ code: "missing_type", path: "bad.md" })]) },
+      details: { issues: expect.arrayContaining([expect.objectContaining({ code: "invalid_yaml", path: "bad.md" })]) },
     });
 
     // Nothing changed: no commit, same tracked files, catalog intact, no staging leftovers

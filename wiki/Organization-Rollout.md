@@ -153,8 +153,8 @@ In non-coding desktop environments, concepts often describe business rules, work
 rather than git-tracked source code.
 
 - **Freshness without code sources:** A concept with no code sources is considered fresh when `stale_after` is set
-  and is not in the past. Timestamps for `stale_after` and `last_modified` must use ISO 8601 with an explicit offset (e.g. `2026-09-30T14:00:00Z`); lint warns if the offset is omitted.
-- **Non-code sources:** Non-code sources carry `title`, `author`, `last_modified`, and no `commit`. The `resource` property is a URL (such as a Google Doc, Notion page, Zendesk macro, or Slack permalink) or a stable URI.
+  and is not in the past. Timestamps for `stale_after` and `last_modified` must be RFC 3339 with an explicit offset (e.g. `2026-09-30T14:00:00Z`) or a date (`2026-09-30`); lint warns otherwise, and a malformed `stale_after` counts as stale.
+- **Non-code sources:** Non-code sources carry `title`, `author` (an actor such as `team:finance`), `last_modified`, and no `commit`. The `resource` property is a URL (such as a Google Doc, Notion page, Zendesk macro, or Slack permalink) or a stable URI.
   - *Canonical URLs:* Server lint warns (`invalid_resource`) when `resource` contains whitespace or any shell metacharacters (`` ` $ ; | & < > ( ) \ ' " ``). The warning is accepted for canonical URLs containing `&` (such as Slack thread permalinks); agents record URLs exactly as shared and never rewrite or re-encode them.
   - *Pasted text:* When documents are pasted without an existing URL, use a stable URI such as `urn:ok-fine:pasted:<slug>` with `title` and `author`.
   - *Dates:* URL sources require `last_modified`, taken from the document or its owner, never the time it was read; a URL whose date nobody knows is not cited until it is known. Pasted text carries `last_modified` only when its date is stated.
@@ -162,7 +162,7 @@ rather than git-tracked source code.
   - *Privacy and secrets:* Never record personal data (customer or employee names, emails, phone numbers) or secrets; `owners` on the overview and `author` in sources hold team or role names only.
 - **Drift detection:** Non-code sources define `resource` as a URL (or other stable URI) without a `commit` property.
   When a tool available in the session can fetch the source's `resource` URL and report its last-modified timestamp,
-  a source modified after the concept's `generated.at` timestamp counts as drifted.
+  a source modified after the later of the concept's `generated.at` and its latest `verified[].at` counts as drifted.
 - **Refresh:** Stale or drifted concepts should be re-verified against their source documents, updated with
   `write_concept` (updating `sources` and advancing `stale_after`), and verified with `verify_concept`.
 

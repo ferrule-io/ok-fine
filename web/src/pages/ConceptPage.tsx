@@ -15,9 +15,10 @@ import { Page } from "../components/Page.js";
 import { Skeleton } from "../components/Skeleton.js";
 import { Toc } from "../components/Toc.js";
 import { absoluteTime, relativeTime, shortSha } from "../lib/format.js";
+import { conceptUrl } from "../lib/links.js";
 import type { RenderedMarkdown } from "../lib/markdown.js";
 import { addRecent } from "../lib/recent.js";
-import { extraFrontmatter, readSources, readVerified, type SourceRef } from "../lib/sources.js";
+import { extraFrontmatter, readSources, type SourceRef } from "../lib/sources.js";
 
 export function ConceptPage() {
   const params = useParams();
@@ -116,8 +117,10 @@ export function ConceptPage() {
     );
   }
 
-  const isDeprecated = concept.derived?.status?.toLowerCase() === "deprecated";
-  const verifications = readVerified(concept.frontmatter);
+  const isDeprecated = concept.derived?.status === "deprecated";
+  const verifications = concept.derived?.verifications ?? [];
+  const supersededBy = concept.derived?.supersededBy ?? null;
+  const staleAfter = concept.derived?.staleAfter ?? null;
   const extras = extraFrontmatter(concept.frontmatter);
 
   return (
@@ -140,6 +143,18 @@ export function ConceptPage() {
 
           {concept.derived?.description && (
             <p className="mt-2 text-lg text-muted leading-relaxed">{concept.derived.description}</p>
+          )}
+
+          {supersededBy && (
+            <p className="mt-2 text-sm text-muted">
+              Superseded by{" "}
+              <Link
+                to={conceptUrl(supersededBy.project, supersededBy.id)}
+                className="font-mono text-accent-500 hover:text-accent-400 hover:underline"
+              >
+                {supersededBy.project === project ? supersededBy.id : `${supersededBy.project}/${supersededBy.id}`}
+              </Link>
+            </p>
           )}
         </div>
 
@@ -225,17 +240,18 @@ export function ConceptPage() {
               <span className="text-muted block">Verified</span>
               {verifications.length > 0 ? (
                 <div className="space-y-1.5 pl-1">
-                  {verifications.map((v, i) => (
-                    <div key={`${v.by}-${v.at ?? i}`} className="flex items-center justify-between gap-2 text-fg">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <Avatar actor={v.by} size={18} />
-                        <span className="truncate font-mono text-[11px]">{v.by}</span>
-                      </div>
-                      {v.at && (
+                  {verifications.map((v) => (
+                    <div key={`${v.by}-${v.at}`} className={clsx("text-fg", !v.current && "opacity-60")}>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Avatar actor={v.by} size={18} />
+                          <span className="truncate font-mono text-[11px]">{v.by}</span>
+                        </div>
                         <span className="text-muted text-[10px] shrink-0" title={absoluteTime(v.at)}>
                           {relativeTime(v.at)}
                         </span>
-                      )}
+                      </div>
+                      {!v.current && <div className="pl-6 text-[10px] text-muted">before last change</div>}
                     </div>
                   ))}
                 </div>
@@ -252,7 +268,11 @@ export function ConceptPage() {
                   concept.derived?.stale ? "text-orange-500 font-semibold" : "text-fg",
                 )}
               >
-                {concept.derived?.staleAfter ? concept.derived.staleAfter.split("T")[0] : "—"}
+                {staleAfter === null
+                  ? "—"
+                  : concept.derived?.staleAfterMalformed
+                    ? `"${staleAfter}" (malformed)`
+                    : staleAfter.split("T")[0]}
               </span>
             </div>
 

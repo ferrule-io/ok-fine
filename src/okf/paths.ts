@@ -4,6 +4,7 @@ import { OkfError } from "../errors.js";
 
 export const PROJECT_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 export function normalizeConceptIdForWrite(raw: string): string {
   let s = raw;
@@ -103,6 +104,37 @@ export function resolveReadPath(raw: string): string {
 
 export function isReservedName(basename: string): boolean {
   return basename === "index.md" || basename === "log.md";
+}
+
+/**
+ * Resolves a path value or link target written in `fromFile` to a bundle-relative file path: a leading `/` means
+ * the bundle root, anything else the file's directory. Null for URLs, directories, and paths leaving the bundle.
+ */
+export function resolveBundlePath(value: string, fromFile: string): string | null {
+  const path = (value.trim().split("#", 1)[0] ?? "").split("?", 1)[0] ?? "";
+  if (path === "" || path.startsWith("//") || path.endsWith("/") || SCHEME_RE.test(path)) {
+    return null;
+  }
+  const decoded = path
+    .split("/")
+    .map((segment) => {
+      try {
+        const text = decodeURIComponent(segment);
+        return /[/\\]/.test(text) ? segment : text;
+      } catch {
+        return segment;
+      }
+    })
+    .join("/");
+  const resolved = posix.normalize(
+    decoded.startsWith("/") ? decoded.slice(1) : posix.join(posix.dirname(fromFile), decoded),
+  );
+  return resolved === "." || resolved === ".." || resolved.startsWith("../") ? null : resolved;
+}
+
+/** Concept ID addressed by a bundle-relative file path; null for reserved and non-markdown files. */
+export function conceptIdOfPath(path: string): string | null {
+  return path.endsWith(".md") && !isReservedName(posix.basename(path)) ? path.slice(0, -3) : null;
 }
 
 export function blobRevision(buf: Buffer): string {

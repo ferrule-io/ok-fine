@@ -21,6 +21,10 @@ describe("links", () => {
       ["a/b", "dir/"],
       ["a/b", "%C3%A9t%C3%A9.md"],
       ["overview", "w.md"],
+      ["a/b", "a%23b.md"],
+      ["a/b", "a%3Fb.md#sec"],
+      ["a/b", "x%2Fy.md"],
+      ["a/b", "%2e%2e/%2e%2e/escape.md"],
     ];
 
     for (const [conceptId, href] of cases) {
@@ -29,6 +33,10 @@ describe("links", () => {
       const resolvedIds = resolved.kind === "concept" ? [resolved.id] : [];
       expect(resolvedIds).toEqual(extracted);
     }
+  });
+
+  it("keeps an encoded # in the concept name", () => {
+    expect(resolveHref("a%23b.md#sec", "a/b")).toEqual({ kind: "concept", id: "a/a#b", hash: "#sec" });
   });
 
   it("resolves non-concept files and anchors", () => {

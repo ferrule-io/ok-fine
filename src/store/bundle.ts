@@ -1,12 +1,11 @@
 import { posix } from "node:path";
-import type { ConceptRecord } from "../okf/concept.js";
+import { type ConceptRecord, parseConcept } from "../okf/concept.js";
 import { type DirListing, renderIndex } from "../okf/index-file.js";
 import { type LintIssue, lintConceptFile, lintIndexFile, lintLogFile } from "../okf/lint.js";
 import { isReservedName } from "../okf/paths.js";
-import { displayTitle } from "../okf/semantics.js";
 import type { BundleSource } from "./backend.js";
 
-/** True for non-reserved `.md` files, i.e. files that hold a concept. */
+/** True for non-reserved `.md` files, i.e. files that may hold a concept (they need a `type` to be one). */
 export function isConceptPath(path: string): boolean {
   const name = posix.basename(path);
   return !isReservedName(name) && name.toLowerCase().endsWith(".md");
@@ -137,10 +136,18 @@ export class BundleTree {
   }
 }
 
+type ConceptLookup = (id: string) => ConceptRecord | undefined;
+
+/** Markdown files that are not concepts: no parseable frontmatter with a `type`. */
+function nonConceptFiles(tree: BundleTree, lookup: ConceptLookup): string[] {
+  return tree.conceptFiles.filter((file) => !lookup(file.slice(0, -3)));
+}
+
 export function buildDirListing(
   tree: BundleTree,
   relDir: string,
-  catalogLookup: (id: string) => ConceptRecord | undefined,
+  lookup: ConceptLookup,
+  nonConcepts: readonly string[] = nonConceptFiles(tree, lookup),
 ): DirListing {
   const normRelDir = normalizeDir(relDir);
   const isRoot = normRelDir === "";
@@ -155,17 +162,22 @@ export function buildDirListing(
       continue;
     }
     const itemRel = isRoot ? name : posix.join(normRelDir, name);
-    if (name.toLowerCase().endsWith(".md")) {
-      const conceptId = itemRel.slice(0, -3);
-      const record = catalogLookup(conceptId);
-      concepts.push({
-        file: name,
-        title: record?.title ?? displayTitle(null, conceptId),
-        description: record?.description ?? null,
-        type: record?.type ?? null,
-      });
+    const record = isConceptPath(name) ? lookup(itemRel.slice(0, -3)) : undefined;
+    if (record) {
+      concepts.push({ file: name, title: record.title, description: record.description, type: record.type });
     } else {
       files.push(name);
+    }
+  }
+
+  // child dir -> markdown files below it that count as files, not concepts
+  const nonConceptCounts = new Map<string, number>();
+  const prefix = isRoot ? "" : `${normRelDir}/`;
+  for (const file of nonConcepts) {
+    const slash = file.indexOf("/", prefix.length);
+    if (slash !== -1 && file.startsWith(prefix)) {
+      const child = file.slice(prefix.length, slash);
+      nonConceptCounts.set(child, (nonConceptCounts.get(child) ?? 0) + 1);
     }
   }
 
@@ -175,7 +187,8 @@ export function buildDirListing(
     if (counts.conceptCount + counts.fileCount === 0) {
       continue;
     }
-    dirs.push({ name, conceptCount: counts.conceptCount, fileCount: counts.fileCount });
+    const moved = nonConceptCounts.get(name) ?? 0;
+    dirs.push({ name, conceptCount: counts.conceptCount - moved, fileCount: counts.fileCount + moved });
   }
 
   return { isRoot, concepts, files, dirs };
@@ -184,11 +197,13 @@ export function buildDirListing(
 /**
  * Plans index.md changes for `dirs` (plus their ancestors) or every dir. `content: null` means delete.
  * Ordered deepest-first so a child's deletion (which prunes its dir) precedes its parent.
+ * `rootIndex` is the stored root index.md, whose metadata is kept.
  */
 export function planIndexes(
   tree: BundleTree,
   dirs: string[] | "all",
-  lookup: (id: string) => ConceptRecord | undefined,
+  lookup: ConceptLookup,
+  rootIndex: string | null = null,
 ): Array<{ path: string; content: string | null }> {
   if (tree.isEmpty) {
     return [];
@@ -217,6 +232,7 @@ export function planIndexes(
     return b.localeCompare(a);
   });
 
+  const nonConcepts = nonConceptFiles(tree, lookup);
   const plan: Array<{ path: string; content: string | null }> = [];
   for (const dir of sorted) {
     const indexPath = dir === "" ? "index.md" : `${dir}/index.md`;
@@ -232,7 +248,7 @@ export function planIndexes(
         continue;
       }
     }
-    plan.push({ path: indexPath, content: renderIndex(buildDirListing(tree, dir, lookup)) });
+    plan.push({ path: indexPath, content: renderIndex(buildDirListing(tree, dir, lookup, nonConcepts), rootIndex) });
   }
   return plan;
 }
@@ -246,12 +262,16 @@ export async function lintBundle(
 ): Promise<{ conformant: boolean; issues: LintIssue[] }> {
   const issues: LintIssue[] = [];
   const tree = new BundleTree(source.paths);
-  const conceptIdSet = new Set(tree.conceptFiles.map((f) => f.slice(0, -3)));
+  const conceptTexts = new Map<string, string>();
   const allBundleFiles = new Set<string>([...tree.conceptFiles, ...tree.otherFiles]);
 
   const ctx = {
     now,
-    conceptExists: (id: string) => conceptIdSet.has(id),
+    // Parsed on demand: only `superseded_by` targets are looked up.
+    conceptExists: (id: string) => {
+      const text = conceptTexts.get(`${id}.md`);
+      return text !== undefined && parseConcept("", id, `${id}.md`, Buffer.from(text)) !== null;
+    },
     fileExists: (relPath: string) => allBundleFiles.has(relPath),
     crossProjectConceptExists: options?.crossProjectConceptExists,
   };
@@ -264,8 +284,11 @@ export async function lintBundle(
   for (const cFile of tree.conceptFiles) {
     const text = await readText(cFile);
     if (text !== null) {
-      issues.push(...lintConceptFile(cFile, text, ctx));
+      conceptTexts.set(cFile, text);
     }
+  }
+  for (const [path, text] of conceptTexts) {
+    issues.push(...lintConceptFile(path, text, ctx));
   }
 
   if (tree.hasFile("index.md")) {
@@ -292,10 +315,12 @@ export async function lintBundle(
     }
   }
 
-  if (tree.hasFile("log.md")) {
-    const text = await readText("log.md");
-    if (text !== null) {
-      issues.push(...lintLogFile("log.md", text));
+  for (const path of tree.paths) {
+    if (posix.basename(path) === "log.md") {
+      const text = await readText(path);
+      if (text !== null) {
+        issues.push(...lintLogFile(path, text));
+      }
     }
   }
 
