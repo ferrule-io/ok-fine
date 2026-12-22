@@ -41,6 +41,7 @@ export function lintConceptFile(
   text: string,
   ctx: {
     now: Date;
+    /** True only for files that parse as concepts; a README without a `type` is a file, not a concept. */
     conceptExists(id: string): boolean;
     fileExists(bundlePath: string): boolean;
     crossProjectConceptExists?(project: string, id: string): boolean;
@@ -255,7 +256,7 @@ export function lintConceptFile(
   // Links
   const conceptId = path.endsWith(".md") ? path.slice(0, -3) : path;
   for (const target of extractLinks(body, conceptId)) {
-    if (!ctx.conceptExists(target)) {
+    if (!ctx.fileExists(`${target}.md`)) {
       report("info", "broken_link", `link to concept "${target}" does not exist`);
     }
   }

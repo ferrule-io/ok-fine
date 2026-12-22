@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import type { ConceptRecord } from "../okf/concept.js";
+import { type ConceptRecord, parseConcept } from "../okf/concept.js";
 import { type DirListing, renderIndex } from "../okf/index-file.js";
 import { type LintIssue, lintConceptFile, lintIndexFile, lintLogFile } from "../okf/lint.js";
 import { isReservedName } from "../okf/paths.js";
@@ -262,12 +262,16 @@ export async function lintBundle(
 ): Promise<{ conformant: boolean; issues: LintIssue[] }> {
   const issues: LintIssue[] = [];
   const tree = new BundleTree(source.paths);
-  const conceptIdSet = new Set(tree.conceptFiles.map((f) => f.slice(0, -3)));
+  const conceptTexts = new Map<string, string>();
   const allBundleFiles = new Set<string>([...tree.conceptFiles, ...tree.otherFiles]);
 
   const ctx = {
     now,
-    conceptExists: (id: string) => conceptIdSet.has(id),
+    // Parsed on demand: only `superseded_by` targets are looked up.
+    conceptExists: (id: string) => {
+      const text = conceptTexts.get(`${id}.md`);
+      return text !== undefined && parseConcept("", id, `${id}.md`, Buffer.from(text)) !== null;
+    },
     fileExists: (relPath: string) => allBundleFiles.has(relPath),
     crossProjectConceptExists: options?.crossProjectConceptExists,
   };
@@ -280,8 +284,11 @@ export async function lintBundle(
   for (const cFile of tree.conceptFiles) {
     const text = await readText(cFile);
     if (text !== null) {
-      issues.push(...lintConceptFile(cFile, text, ctx));
+      conceptTexts.set(cFile, text);
     }
+  }
+  for (const [path, text] of conceptTexts) {
+    issues.push(...lintConceptFile(path, text, ctx));
   }
 
   if (tree.hasFile("index.md")) {

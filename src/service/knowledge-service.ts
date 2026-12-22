@@ -730,7 +730,7 @@ export class KnowledgeService {
 
     const ctx = {
       now,
-      conceptExists: (targetId: string) => tree.hasFile(`${targetId}.md`),
+      conceptExists: (targetId: string) => this.catalog.get(project, targetId) !== undefined,
       fileExists: (bundlePath: string) => tree.exists(bundlePath),
       crossProjectConceptExists: (targetProject: string, targetId: string) =>
         this.canReadProject(p, targetProject) && this.catalog.get(targetProject, targetId) !== undefined,
@@ -1358,7 +1358,7 @@ export class KnowledgeService {
 
       const issues = lintConceptFile(`${cleanId}.md`, newContent, {
         now: new Date(),
-        conceptExists: (id: string) => tree.hasFile(`${id}.md`),
+        conceptExists: (id: string) => this.catalog.get(args.project, id) !== undefined,
         fileExists: (bundlePath: string) => tree.exists(bundlePath),
         crossProjectConceptExists: (targetProject: string, targetId: string) =>
           this.catalog.get(targetProject, targetId) !== undefined,

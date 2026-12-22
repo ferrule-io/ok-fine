@@ -134,6 +134,20 @@ describe("KnowledgeService", () => {
     expect(note.links.outbound).toEqual([]);
     expect(note.issues).toEqual([]);
 
+    // The same file cannot succeed a concept: write, read, and project lint agree.
+    const retired = await service.writeConcept(alice, {
+      project: "acme",
+      id: "notes/old",
+      frontmatter: { type: "Note", status: "deprecated", superseded_by: "/README.md" },
+      body: "See the [readme](/README.md).",
+      actor: "test/1.0",
+    });
+    const broken = [expect.objectContaining({ code: "broken_superseded_by", path: "notes/old.md" })];
+    expect(retired.issues).toEqual(broken);
+    expect((await service.readConcept(alice, "acme", "notes/old")).issues).toEqual(broken);
+    const lint = await service.lint(alice, "acme");
+    expect(lint.issues.filter((i) => i.path.startsWith("notes/"))).toEqual(broken);
+
     // A file without a type is readable but cannot be verified.
     expect((await service.readConcept(alice, "acme", "README")).derived).toBeNull();
     await expect(
