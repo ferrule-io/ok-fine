@@ -6,6 +6,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { isProcessAlive, lockDataDir, tryLockDataDir } from "./data-dir-lock.js";
 import { pathExists } from "./store/fs-util.js";
 
+/** Child processes load the TypeScript sources directly, where Node does not map `.js` imports to `.ts` files. */
+const RESOLVE_TS_IMPORTS = `
+import { registerHooks } from "node:module";
+registerHooks({
+  resolve: (specifier, context, next) =>
+    next(specifier.startsWith(".") ? specifier.replace(/\\.js$/, ".ts") : specifier, context),
+});`;
+
 describe("lockDataDir", () => {
   let dataDir: string;
   let lockPath: string;
@@ -177,7 +185,8 @@ describe("lockDataDir", () => {
   it("serializes concurrent stale takeover so exactly one process acquires", async () => {
     const lockModuleUrl = new URL("./data-dir-lock.ts", import.meta.url).href;
     const childCode = `
-import { tryLockDataDir } from ${JSON.stringify(lockModuleUrl)};
+${RESOLVE_TS_IMPORTS}
+const { tryLockDataDir } = await import(${JSON.stringify(lockModuleUrl)});
 const targetDir = process.argv[1];
 try {
   const res = await tryLockDataDir(targetDir);
@@ -271,7 +280,8 @@ try {
   it("serializes concurrent stale takeover seeded with dead-pid gen-0 guard", async () => {
     const lockModuleUrl = new URL("./data-dir-lock.ts", import.meta.url).href;
     const childCode = `
-import { tryLockDataDir } from ${JSON.stringify(lockModuleUrl)};
+${RESOLVE_TS_IMPORTS}
+const { tryLockDataDir } = await import(${JSON.stringify(lockModuleUrl)});
 const targetDir = process.argv[1];
 try {
   const res = await tryLockDataDir(targetDir);
