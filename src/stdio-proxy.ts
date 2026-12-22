@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import type { Logger, StorageConfig } from "./config.js";
 import { isProcessAlive, tryLockDataDir } from "./data-dir-lock.js";
-import { localEndpointPath, type RunningLocalHost } from "./local-host.js";
+import { assertPrivateEndpointDir, localEndpointPath, type RunningLocalHost } from "./local-host.js";
 
 const JsonRpcMessageSchema = z
   .object({
@@ -38,7 +38,9 @@ export interface RunningStdioProxy {
   close(): Promise<void>;
 }
 
-function tryConnectSocket(endpoint: string): Promise<net.Socket | null> {
+/** Null when no host accepts connections; throws when the endpoint could belong to another user. */
+async function tryConnectSocket(endpoint: string): Promise<net.Socket | null> {
+  await assertPrivateEndpointDir(endpoint);
   const { promise, resolve } = Promise.withResolvers<net.Socket | null>();
   const socket = net.createConnection(endpoint);
   const onError = () => {

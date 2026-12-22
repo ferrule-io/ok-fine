@@ -109,7 +109,7 @@ describe("KnowledgeService", () => {
     const { service } = await setupService();
     const parent = await createTempDir();
     await writeV02Bundle(join(parent, "bundle"));
-    const chunks: Buffer[] = [];
+    const chunks: Uint8Array[] = [];
     for await (const chunk of tar.c({ gzip: true, cwd: parent }, ["bundle"])) chunks.push(chunk);
 
     const res = await service.importArchive(alice, {
@@ -1081,7 +1081,7 @@ title: Remote X
 
     // Sync now should fail rebase, push the per-project conflict branch, and reset to origin/main
     const syncStatus = await service.syncNow();
-    expect(syncStatus.lastError).toMatch(/^rebase conflict; local commits preserved as conflict \S+ in alpha$/);
+    expect(syncStatus.lastError).toMatch(/^rebase conflict; local commits preserved as conflict \S+$/);
 
     // Remote conflict branch holds the original local commit with the local content
     const branch = execSync("git for-each-ref --format='%(refname:short)' refs/heads/ok-fine/", { cwd: bareDir })
@@ -1246,7 +1246,7 @@ title: Remote X
     await writeFile(join(twoRootsDir, "root1", "a.md"), "---\ntype: Note\n---\n# A");
     await writeFile(join(twoRootsDir, "root2", "b.md"), "---\ntype: Note\n---\n# B");
 
-    const twoRootsTarChunks: Buffer[] = [];
+    const twoRootsTarChunks: Uint8Array[] = [];
     const p2 = tar.c({ gzip: true, cwd: twoRootsDir }, ["root1", "root2"]);
     for await (const chunk of p2) twoRootsTarChunks.push(chunk);
     const twoRootsBuf = Buffer.concat(twoRootsTarChunks);
@@ -1261,7 +1261,7 @@ title: Remote X
     await writeFile(join(symlinkDir, "bundle", "real.txt"), "hello");
     await symlink("real.txt", join(symlinkDir, "bundle", "sym.txt"));
 
-    const symTarChunks: Buffer[] = [];
+    const symTarChunks: Uint8Array[] = [];
     const pSym = tar.c({ gzip: true, cwd: symlinkDir }, ["bundle"]);
     for await (const chunk of pSym) symTarChunks.push(chunk);
     const symBuf = Buffer.concat(symTarChunks);
@@ -1275,7 +1275,7 @@ title: Remote X
     execSync(`mkdir -p "${join(nonConfDir, "bundle")}"`);
     await writeFile(join(nonConfDir, "bundle", "bad.md"), "---\ntype: [unclosed\n---\n# Bad YAML");
 
-    const nonConfChunks: Buffer[] = [];
+    const nonConfChunks: Uint8Array[] = [];
     const pNonConf = tar.c({ gzip: true, cwd: nonConfDir }, ["bundle"]);
     for await (const chunk of pNonConf) nonConfChunks.push(chunk);
     const nonConfBuf = Buffer.concat(nonConfChunks);
@@ -2206,5 +2206,113 @@ title: Remote X
       );
       expect(brokenWarningMember).toBeUndefined();
     });
+
+    it("write lint and delete do not reveal concepts of unreadable projects", async () => {
+      const { service } = await setupAclService();
+      const written = await service.writeConcept(outsider, {
+        project: "public-proj",
+        id: "probe",
+        frontmatter: { type: "Note" },
+        body: "[x](okf://hr/policies/compensation)\n",
+        actor: "test/1.0",
+      });
+      expect(written.issues.map((i) => i.code)).toContain("broken_cross_link");
+
+      await service.writeConcept(alice, {
+        project: "hr",
+        id: "secret-link",
+        frontmatter: { type: "Note" },
+        body: "[g](okf://public-proj/guides/compensation)\n",
+        actor: "human:alice",
+      });
+      const deleted = await service.deleteConcept(outsider, {
+        project: "public-proj",
+        id: "guides/compensation",
+        actor: "test/1.0",
+      });
+      expect(deleted.brokenInbound).toEqual([]);
+    });
+
+    it("treats a project named like an Object.prototype member as unlisted", async () => {
+      const { service } = await setupAclService();
+      await service.writeConcept(alice, {
+        project: "public-proj",
+        id: "old",
+        frontmatter: { type: "Note", status: "deprecated", superseded_by: "okf://constructor/x" },
+        body: "zebra\n",
+        actor: "human:alice",
+      });
+      expect((await service.readConcept(outsider, "public-proj", "old")).links.outbound).toEqual([
+        { project: "constructor", id: "x", exists: false },
+      ]);
+      await expect(service.search(outsider, { query: "zebra" })).resolves.toBeDefined();
+    });
+
+    it("requires admin to bind an open project to a new repository", async () => {
+      const { service } = await setupAclService();
+      const bind = (p: Principal, project: string, repositories: string[]) =>
+        service.writeConcept(p, {
+          project,
+          id: "overview",
+          frontmatter: { type: "Project", title: "P", repositories },
+          body: "# Overview\n",
+          actor: "test/1.0",
+        });
+
+      await expect(bind(outsider, "public-proj", ["github.com/acme/shop"])).rejects.toMatchObject({
+        code: "forbidden",
+        status: 403,
+      });
+      expect(service.listProjects(alice, { repository: "github.com/acme/shop" }).projects).toEqual([]);
+
+      await bind(superAdmin, "public-proj", ["github.com/acme/shop", "github.com/acme/web"]);
+      // The same binding in another notation, and a removal.
+      await bind(outsider, "public-proj", ["git@github.com:Acme/Shop.git"]);
+      await expect(bind(outsider, "public-proj", ["github.com/acme/web"])).rejects.toMatchObject({ code: "forbidden" });
+      // A project with its own rule is governed by that rule.
+      await bind(hrAdmin, "hr", ["github.com/acme/hr"]);
+
+      const open = (await setupService()).service;
+      await open.createProject(outsider, { project: "shop", title: "Shop", actor: "test/1.0" });
+      await open.writeConcept(outsider, {
+        project: "shop",
+        id: "overview",
+        frontmatter: { type: "Project", repositories: ["github.com/acme/shop"] },
+        body: "# Overview\n",
+        actor: "test/1.0",
+      });
+      expect(open.listProjects(outsider, { repository: "github.com/acme/shop" }).projects).toHaveLength(1);
+    });
   });
+
+  it("rejects oversized filters and frontmatter, unparseable markdown, and server-managed ids", async () => {
+    const { service, storage } = await setupService();
+    await service.createProject(alice, { project: "p", title: "P", actor: "test/1.0" });
+    const head = async () => (await storage.git.run(["rev-parse", "HEAD"])).stdout;
+    const before = await head();
+    const write = (frontmatter: Record<string, unknown>, body: string) =>
+      service.writeConcept(alice, { project: "p", id: "x", frontmatter, body, actor: "test/1.0" });
+
+    expect(() => service.listProjects(alice, { query: "a".repeat(513) })).toThrow(
+      expect.objectContaining({ code: "bad_request", status: 400 }),
+    );
+    expect(() => service.listProjects(alice, { team: "a".repeat(513) })).toThrow(
+      expect.objectContaining({ code: "bad_request", status: 400 }),
+    );
+    const complex = "> ".repeat(100_000);
+    await expect(write({ type: "Note" }, complex)).rejects.toMatchObject({ code: "bad_request", status: 400 });
+    await expect(
+      service.createProject(alice, { project: "q", title: "Q", description: `${complex}x`, actor: "test/1.0" }),
+    ).rejects.toMatchObject({ code: "bad_request", status: 400 });
+    const keys = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`k${i}`, i]));
+    await expect(write({ type: "Note", ...keys }, "")).rejects.toMatchObject({ code: "invalid_frontmatter" });
+    for (const id of ["log", "index"]) {
+      const args = { project: "p", id, actor: "test/1.0" };
+      await expect(service.deleteConcept(alice, args)).rejects.toMatchObject({ code: "invalid_id", status: 400 });
+      await expect(service.verifyConcept(alice, args)).rejects.toMatchObject({ code: "invalid_id", status: 400 });
+    }
+
+    expect(await head()).toBe(before);
+    expect(service.catalog.get("p", "x")).toBeUndefined();
+  }, 20_000);
 });

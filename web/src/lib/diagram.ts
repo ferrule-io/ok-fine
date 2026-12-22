@@ -7,6 +7,8 @@ const MERMAID_SECURE_KEYS = [
   "startOnLoad",
   "maxTextSize",
   "suppressErrorRendering",
+  "imageLabels",
+  "limits",
   "maxEdges",
   "themeCSS",
   "themeVariables",
@@ -69,30 +71,17 @@ export async function renderMermaid(code: string, dark: boolean): Promise<string
       const config: MermaidConfig = {
         startOnLoad: false,
         securityLevel: "strict",
-        theme: dark ? "dark" : "default",
-        htmlLabels: false,
-        flowchart: { htmlLabels: false },
-        suppressErrorRendering: true,
+        // The looks of mermaid 12, which fit the UI's own themes.
+        theme: dark ? "classic-dark" : "classic",
+        flowchart: { curve: "basis" },
         secure: MERMAID_SECURE_KEYS,
       };
 
       mermaid.initialize(config);
 
       const { svg } = await mermaid.render(id, code);
-      const sanitized = sanitizeDiagramSvg(svg);
-      if (!sanitized) {
-        if (typeof document !== "undefined") {
-          document.getElementById(`d${id}`)?.remove();
-          document.getElementById(id)?.remove();
-        }
-        return null;
-      }
-      return sanitized;
+      return sanitizeDiagramSvg(svg) || null;
     } catch {
-      if (typeof document !== "undefined") {
-        document.getElementById(`d${id}`)?.remove();
-        document.getElementById(id)?.remove();
-      }
       return null;
     }
   };

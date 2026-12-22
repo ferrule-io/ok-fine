@@ -119,6 +119,12 @@ body.dark {
   }
 }
 
+/* Before the custom classes, whose link styles override it */
+.prose a {
+  color: var(--color-accent-500);
+  text-underline-offset: 4px;
+}
+
 /* Markdown custom classes */
 .okf-cite {
   display: inline-flex;
@@ -210,8 +216,8 @@ body.dark {
   transition: opacity 0.15s ease-in-out;
 }
 
-:is(h1, h2, h3, h4, h5, h6):hover > .okf-anchor,
-.okf-anchor:focus-visible {
+.okf-anchor:focus-visible,
+:is(h1, h2, h3, h4, h5, h6):hover > .okf-anchor {
   opacity: 1;
   color: var(--color-accent-500);
 }
@@ -282,11 +288,6 @@ pre.shiki {
   --tw-prose-links: var(--color-accent-500);
   --tw-prose-invert-links: var(--color-accent-400);
   --tw-prose-quote-borders: var(--color-accent-500);
-}
-
-.prose a {
-  color: var(--color-accent-500);
-  text-underline-offset: 4px;
 }
 
 .prose blockquote {

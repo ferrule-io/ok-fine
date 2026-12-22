@@ -305,6 +305,10 @@ describe("loadConfig", () => {
       });
     });
 
+    it("rejects a misspelled rule key instead of leaving the project open", () => {
+      expect(() => loadConfig({ ...required, PROJECT_ACCESS: '{"hr":{"readgroups":["x"]}}' })).toThrow(/readgroups/);
+    });
+
     it("parses valid PROJECT_ACCESS_FILE", async () => {
       const dir = await mkdtemp(join(tmpdir(), "okf-config-test-"));
       const filePath = join(dir, "access.json");

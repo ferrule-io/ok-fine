@@ -1,5 +1,6 @@
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import type { FastifyInstance } from "fastify";
+import { OkfError } from "../errors.js";
 
 /** The `fetch` face of the SDK's `createMcpHandler` result. */
 export type McpFetch = (request: Request, options: { authInfo?: AuthInfo; parsedBody?: unknown }) => Promise<Response>;
@@ -16,7 +17,13 @@ export function registerMcpRoute(app: FastifyInstance, mcpFetch: McpFetch, publi
     method: ["GET", "POST", "DELETE"],
     url: "/mcp",
     config: { permission: "read" },
+    // A route limit overrides the larger limits of the archive and text body parsers.
+    bodyLimit: 4 * 1024 * 1024,
     handler: async (req, reply) => {
+      const mediaType = req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+      if (req.method === "POST" && mediaType !== "application/json") {
+        throw new OkfError("unsupported_media", 415, "send application/json");
+      }
       const headers = new Headers();
       for (const [name, value] of Object.entries(req.headers)) {
         if (value === undefined || DROPPED_HEADERS[name]) continue;

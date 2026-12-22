@@ -189,7 +189,8 @@ const storageEnvShape = {
   PROJECT_ACCESS_FILE: z.string().optional(),
 };
 
-const projectAccessRuleSchema = z.object({
+// Strict: a misspelled key would otherwise leave the project open to everyone.
+const projectAccessRuleSchema = z.strictObject({
   readGroups: z.array(z.string()).default([]),
   writeGroups: z.array(z.string()).default([]),
 });

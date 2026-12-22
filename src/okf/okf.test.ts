@@ -10,7 +10,13 @@ import {
 import { type DirListing, renderIndex } from "./index-file.js";
 import { lintConceptFile, lintLogFile } from "./lint.js";
 import { prependLogEntry } from "./log-file.js";
-import { computationBlocks, extractCrossProjectLinks, extractLinks, parseCrossProjectTarget } from "./markdown.js";
+import {
+  computationBlocks,
+  extractCrossProjectLinks,
+  extractLinks,
+  isMarkdownTooComplex,
+  parseCrossProjectTarget,
+} from "./markdown.js";
 import { normalizeConceptIdForWrite, resolveReadPath } from "./paths.js";
 import { normalizeRepository } from "./repository.js";
 import { contentChanged, effectiveStatus, isStale, parseActor, parseTimestamp, trustTier } from "./semantics.js";
@@ -519,6 +525,39 @@ sources:
     const fixed = new Date("2026-10-05T12:00:00Z");
     expect(isoAfterDays(fixed, 180)).toBe("2027-04-03T12:00:00Z");
     expect(isoAfterDays(fixed, 0)).toBe("2026-10-05T12:00:00Z");
+  });
+});
+
+describe("hostile input", () => {
+  it("serializes a body with a long run of inner whitespace", () => {
+    const parsed = parseFrontmatter("type: Note\n");
+    if (!("doc" in parsed)) throw new Error("expected a document");
+    const body = `${" ".repeat(1_000_000)}x`;
+    expect(serializeConcept(parsed.doc, `${body} \n\n`)).toBe(`---\ntype: Note\n---\n\n${body}\n`);
+  });
+
+  it("gives up on markdown that lexes in quadratic time or nests too deeply", () => {
+    expect(isMarkdownTooComplex("[*a](".repeat(40_000))).toBe(true);
+    expect(extractLinks("> ".repeat(100_000), "a")).toEqual([]);
+    const large = "# a [b](c.md)\n".repeat(2000);
+    expect(isMarkdownTooComplex(large)).toBe(false);
+    expect(extractLinks(large, "a")).toEqual(["c"]);
+  }, 20_000);
+
+  it("reports unparseable markdown as a lint error", () => {
+    const issues = lintConceptFile("a.md", `---\ntype: Note\n---\n\n${"> ".repeat(100_000)}x\n`, {
+      now: new Date(),
+      conceptExists: () => true,
+      fileExists: () => true,
+    });
+    expect(issues).toContainEqual(expect.objectContaining({ severity: "error", code: "markdown_too_complex" }));
+  }, 20_000);
+
+  it("rejects duplicate keys at any depth and parses many distinct keys", () => {
+    expect(parseFrontmatter("a: 1\na: 2\n")).toMatchObject({ error: "invalid_yaml" });
+    expect(parseFrontmatter("list:\n  - m: { b: 1, b: 2 }\n")).toMatchObject({ error: "invalid_yaml" });
+    const many = parseFrontmatter(Array.from({ length: 20_000 }, (_, i) => `k${i}: ${i}\n`).join(""));
+    expect("data" in many && Object.keys(many.data).length).toBe(20_000);
   });
 });
 

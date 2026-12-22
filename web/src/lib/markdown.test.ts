@@ -21,6 +21,12 @@ describe("renderConceptMarkdown security", () => {
     expect(rendered.html).toContain("Hello");
   });
 
+  it("keeps only the renderer's own classes, so content cannot be positioned over the UI", () => {
+    const mixed = sanitizeMarkdownHtml('<a class="fixed inset-0 okf-broken" href="https://x.example">x</a>');
+    expect(mixed).toContain('class="okf-broken"');
+    expect(sanitizeMarkdownHtml('<div class="fixed inset-0">x</div>')).toBe("<div>x</div>");
+  });
+
   it("neutralizes javascript: and data: links", () => {
     const renderedJs = renderConceptMarkdown("[click me](javascript:alert(1))", dummyCtx);
     expect(renderedJs.html).not.toContain('href="javascript:');

@@ -1,5 +1,5 @@
 ```sh
-mise install          # Node 24, pnpm 11
+mise install          # Node 24, pnpm 12
 pnpm install
 pnpm typecheck
 pnpm lint             # biome check: lint, formatting, import order; warnings fail
